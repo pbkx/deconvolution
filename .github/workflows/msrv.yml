@@ -5,16 +5,20 @@ on:
     branches: ["main"]
   pull_request:
 
-env:
-  MSRV: 1.88.0
-
 jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Read rust-version from Cargo.toml
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -er '.packages[0].rust_version // error("missing package.rust-version")')
+          # Override the stable channel in rust-toolchain.toml for both the cache and Cargo.
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ env.MSRV }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --all-features
