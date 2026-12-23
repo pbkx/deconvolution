@@ -10,4 +10,4 @@ pub use crate::algorithms::{
     tikhonov_inverse_filter_with, truncated_inverse_filter, truncated_inverse_filter_with,
     unsupervised_wiener, unsupervised_wiener_with, wiener, wiener_with,
 };
-pub use crate::core::regularizer::{RegOperator2D, RegOperator3D};
+pub use crate::legacy::regularizer::{RegOperator2D, RegOperator3D};

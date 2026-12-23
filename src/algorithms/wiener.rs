@@ -2,12 +2,12 @@ use image::DynamicImage;
 use ndarray::{Array2, Array3, Axis};
 use num_complex::Complex32;
 
-use crate::core::convert::{PlanarImage, rebuild_dynamic_like};
-use crate::core::fft::{
+use crate::legacy::convert::{PlanarImage, rebuild_dynamic_like};
+use crate::legacy::fft::{
     fft2_forward_real, fft2_inverse_complex, fft3_forward_real, fft3_inverse_complex,
 };
-use crate::core::plan_cache::PlanCache;
-use crate::core::util::next_fast_len;
+use crate::legacy::plan_cache::PlanCache;
+use crate::legacy::util::next_fast_len;
 use crate::otf::Transfer2D;
 use crate::otf::convert::{psf2otf, psf2otf_3d};
 use crate::preprocess::{normalize_range, normalize_range_3d};

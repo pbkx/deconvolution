@@ -306,7 +306,7 @@
 //! Runnable examples: See `examples/` and the repository README.
 
 mod algorithms;
-mod core;
+mod legacy;
 
 pub mod blind;
 pub mod error;
@@ -321,10 +321,10 @@ pub mod simulate;
 pub mod spectral;
 pub mod traits;
 
-pub use crate::core::diagnostics::SolveReport;
-pub use crate::core::stopping::StopReason;
 pub use crate::error::{Error, Result};
 pub use crate::iterative::{RichardsonLucy, richardson_lucy};
+pub use crate::legacy::diagnostics::SolveReport;
+pub use crate::legacy::stopping::StopReason;
 pub use crate::otf::{Transfer2D, Transfer3D};
 pub use crate::psf::{Kernel2D, Kernel3D};
 pub use crate::spectral::{Wiener, wiener};

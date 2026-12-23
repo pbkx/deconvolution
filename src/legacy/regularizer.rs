@@ -1,12 +1,12 @@
 use ndarray::{Array2, Array3};
 
-use crate::core::conv::{Convolution2D, Convolution3D};
-use crate::core::fft::{
+use crate::legacy::conv::{Convolution2D, Convolution3D};
+use crate::legacy::fft::{
     fft2_forward_real, fft2_inverse_complex, fft3_forward_real, fft3_inverse_complex,
 };
-use crate::core::operator::{LinearOperator2D, LinearOperator3D};
-use crate::core::plan_cache::PlanCache;
-use crate::core::validate::{finite_real_2d, finite_real_3d};
+use crate::legacy::operator::{LinearOperator2D, LinearOperator3D};
+use crate::legacy::plan_cache::PlanCache;
+use crate::legacy::validate::{finite_real_2d, finite_real_3d};
 use crate::otf::convert::psf2otf;
 use crate::otf::{Transfer2D, Transfer3D};
 use crate::psf::{Kernel2D, Kernel3D};

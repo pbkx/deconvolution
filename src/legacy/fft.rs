@@ -210,7 +210,7 @@ mod tests {
     use num_complex::Complex32;
 
     use super::{fft2_forward_real, fft2_inverse_complex, fft3_forward_real, fft3_inverse_complex};
-    use crate::core::plan_cache::PlanCache;
+    use crate::legacy::plan_cache::PlanCache;
 
     #[test]
     fn fft2_roundtrip_is_within_tolerance() {

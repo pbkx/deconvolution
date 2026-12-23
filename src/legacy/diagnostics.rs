@@ -60,7 +60,7 @@ impl Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::Diagnostics;
-    use crate::core::stopping::StopReason;
+    use crate::legacy::stopping::StopReason;
 
     #[test]
     fn diagnostics_preserve_recording_order() {

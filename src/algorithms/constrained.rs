@@ -1,12 +1,12 @@
 use image::DynamicImage;
 use ndarray::{Array2, Array3, Axis};
 
-use crate::core::conv::Convolution2D;
-use crate::core::convert::{PlanarImage, rebuild_dynamic_like};
-use crate::core::diagnostics::Diagnostics;
-use crate::core::operator::{LinearOperator2D, inner_product_2d};
-use crate::core::projections::{project_bounds_2d, project_nonnegative_2d};
-use crate::core::stopping::{StopCriteria, check_stop};
+use crate::legacy::conv::Convolution2D;
+use crate::legacy::convert::{PlanarImage, rebuild_dynamic_like};
+use crate::legacy::diagnostics::Diagnostics;
+use crate::legacy::operator::{LinearOperator2D, inner_product_2d};
+use crate::legacy::projections::{project_bounds_2d, project_nonnegative_2d};
+use crate::legacy::stopping::{StopCriteria, check_stop};
 use crate::preprocess::normalize_range;
 use crate::psf::Kernel2D;
 use crate::psf::support::validate;

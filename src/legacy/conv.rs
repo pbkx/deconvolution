@@ -273,7 +273,7 @@ mod tests {
     use super::{Convolution2D, Convolution3D};
     use crate::Kernel2D;
     use crate::Kernel3D;
-    use crate::core::operator::{
+    use crate::legacy::operator::{
         LinearOperator2D, LinearOperator3D, inner_product_2d, inner_product_3d,
     };
     use crate::simulate::blur::blur;
