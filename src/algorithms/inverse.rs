@@ -1,12 +1,14 @@
 //! Direct, stabilized and regularized spectral inversion.
 
 use image::DynamicImage;
+use ndarray::{Array, Dimension};
 use num_complex::Complex64;
 
 use super::known_psf::is_volume;
 use super::spectral_grid::{SpectralFilter, SpectralGrid, SpectralPsf, closed_form_report};
-use crate::core::channels::{Output, restore_image};
-use crate::core::grid::Dims;
+use crate::core::channels::{Output, restore_array, restore_image};
+use crate::core::conv::point_lag;
+use crate::core::grid::{Dims, dims3};
 use crate::core::regularizer::{RegOperator, RegOperator2D, RegOperator3D};
 use crate::core::validate::{nonnegative, positive};
 use crate::psf::Kernel2D;
@@ -470,7 +472,8 @@ impl RegularizedInverseFilter<'_> {
         let grid = SpectralGrid::new(image, support, padding, self.boundary)?;
         let floor = f64::from(self.stabilization_floor).powi(2);
         let lambda = f64::from(lambda);
-        if psf.active == [1; 3]
+        let point = point_lag(psf.values, psf.dims, grid.dims);
+        if point == Some([0; 3])
             && matches!(
                 self.regularizer,
                 RegOperator::Image(RegOperator2D::Identity)
@@ -480,11 +483,18 @@ impl RegularizedInverseFilter<'_> {
             let filter = SpectralFilter::identity_blur(lambda.max(floor - 1.0));
             return Ok(Filter { grid, filter });
         }
-        let penalty = self.regularizer.power(&grid.plan)?;
-        let filter = grid.design(psf, |index, transfer| {
-            let denominator = transfer.norm_sqr() + lambda * penalty[index];
-            Ok(transfer.conj() / denominator.max(floor))
-        })?;
+        let mut penalty = self.regularizer.power(&grid.plan)?;
+        let filter = if let Some(lag) = point {
+            for p in &mut penalty {
+                *p = (lambda * *p).max(floor - 1.0);
+            }
+            grid.regularized_point(lag, &mut penalty)
+        } else {
+            grid.design(psf, |index, transfer| {
+                let denominator = transfer.norm_sqr() + lambda * penalty[index];
+                Ok(transfer.conj() / denominator.max(floor))
+            })?
+        };
         Ok(Filter { grid, filter })
     }
 }
@@ -541,6 +551,43 @@ fn regularize_image(
     }
     let psf = SpectralPsf::new(psf.as_array())?;
     filter_image(image, config.range_policy, |dims| config.build(&psf, dims))
+}
+
+/// Apply the image filter's spectral response to a single array or volume.
+pub(crate) fn regularized_inverse_array<D: Dimension>(
+    image: &Array<f32, D>,
+    psf: &Array<f32, D>,
+    config: &RegularizedInverseFilter<'_>,
+) -> Result<Array<f32, D>> {
+    let volume = image.ndim() == 3;
+    match config.padding {
+        Some(Padding::Explicit2(..)) if volume => return Err(Error::InvalidParameter),
+        Some(padding) if !volume => reject_volume_padding(padding)?,
+        _ => {}
+    }
+    // Array rank determines the type of custom data, even for one slice.
+    // Built-in penalties use all active axes regardless of their builder.
+    match config.regularizer {
+        RegOperator::Image(RegOperator2D::CustomKernel(_) | RegOperator2D::CustomTransfer(_))
+            if volume =>
+        {
+            return Err(Error::DimensionMismatch);
+        }
+        RegOperator::Volume(RegOperator3D::CustomKernel(_) | RegOperator3D::CustomTransfer(_))
+            if !volume =>
+        {
+            return Err(Error::DimensionMismatch);
+        }
+        _ => {}
+    }
+    let psf = SpectralPsf::new(psf)?;
+    let filter = config.build(&psf, dims3(image.shape())?)?;
+    let output = Output::new(ChannelMode::Independent, config.range_policy);
+    let (restored, _) = restore_array(image, output, |channel| {
+        let values = filter.grid.filter(channel.values, &filter.filter)?;
+        Ok((values, closed_form_report()))
+    })?;
+    Ok(restored)
 }
 
 /// Share a single transform plan and response between color channels.

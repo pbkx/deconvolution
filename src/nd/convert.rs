@@ -1,26 +1,88 @@
-use ndarray::Array2;
+//! Checked conversion at the boundary of the array solvers.
 
-use crate::{Error, Kernel2D, Result};
+use std::borrow::Cow;
 
+use ndarray::{Array, Dimension};
+
+use crate::core::grid::dims3;
+use crate::{Error, Result, SolveReport};
+
+/// Dispatch on the sample type without adding array methods to `NdSample`.
 mod sealed {
-    pub trait Sealed {}
+    use super::{Array, Cow, Dimension, Error, NdSample, Result, convert};
 
-    impl Sealed for f32 {}
+    /// Only the supported floating-point types may supply solver samples.
+    pub trait Sealed: Copy {
+        /// Select the array conversions for this sample type.
+        type NdStorage: Storage<Self>;
+    }
+
+    /// Reuse single-precision arrays and convert other types in logical order.
+    pub trait Storage<T: Copy> {
+        /// Prepare the observation or kernel for the solver.
+        fn input<D: Dimension>(input: &Array<T, D>) -> Result<Cow<'_, Array<f32, D>>>;
+        /// Return the restored samples in the original type.
+        fn output<D: Dimension>(input: Array<f32, D>) -> Result<Array<T, D>>;
+    }
+
+    /// The solver accepts strided observations and returns a finite, owned array.
+    pub struct Single;
+
+    impl Storage<f32> for Single {
+        fn input<D: Dimension>(input: &Array<f32, D>) -> Result<Cow<'_, Array<f32, D>>> {
+            if input.iter().any(|value| !value.is_finite()) {
+                return Err(Error::NonFiniteInput);
+            }
+            Ok(Cow::Borrowed(input))
+        }
+
+        fn output<D: Dimension>(input: Array<f32, D>) -> Result<Array<f32, D>> {
+            Ok(input)
+        }
+    }
+
+    /// Other sample widths require checked conversion in both directions.
+    pub struct Converted;
+
+    impl<T: NdSample> Storage<T> for Converted {
+        fn input<D: Dimension>(input: &Array<T, D>) -> Result<Cow<'_, Array<f32, D>>> {
+            convert(input, T::to_f32).map(Cow::Owned)
+        }
+
+        fn output<D: Dimension>(input: Array<f32, D>) -> Result<Array<T, D>> {
+            convert(&input, T::from_f32)
+        }
+    }
+
+    impl Sealed for f32 {
+        type NdStorage = Single;
+    }
+
+    impl Sealed for f64 {
+        type NdStorage = Converted;
+    }
 
     #[cfg(feature = "f16")]
-    impl Sealed for half::f16 {}
+    impl Sealed for half::f16 {
+        type NdStorage = Converted;
+    }
 }
+
+use sealed::Storage;
 
 /// Scalar type accepted by the ndarray convenience APIs.
 ///
-/// Implementations convert through `f32`. The trait is sealed so downstream
-/// crates cannot add sample types with different finite-value behavior.
+/// Both `f32` and `f64` are supported. Enable the `f16` feature for `half::f16`.
+/// The image and PSF are rounded to `f32` before restoration. The result has
+/// the same sample type as the input, with at most `f32` precision. This trait
+/// is sealed.
 pub trait NdSample: Copy + sealed::Sealed {
     /// Convert a sample into the crate's `f32` compute path.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NonFiniteInput`] when the sample is `NaN` or infinite.
+    /// Returns [`Error::NonFiniteInput`] when the sample is `NaN`, infinite, or
+    /// larger in magnitude than `f32::MAX`, or a nonzero `f64` that rounds to zero.
     fn to_f32(self) -> Result<f32>;
 
     /// Convert a finite `f32` solver output back into the sample type.
@@ -32,67 +94,108 @@ pub trait NdSample: Copy + sealed::Sealed {
     fn from_f32(value: f32) -> Result<Self>;
 }
 
+/// Reject non-finite input or an overflowing conversion.
+fn finite(value: f32) -> Result<f32> {
+    if !value.is_finite() {
+        return Err(Error::NonFiniteInput);
+    }
+    Ok(value)
+}
+
 impl NdSample for f32 {
     fn to_f32(self) -> Result<f32> {
-        if !self.is_finite() {
-            return Err(Error::NonFiniteInput);
-        }
-        Ok(self)
+        finite(self)
     }
 
     fn from_f32(value: f32) -> Result<Self> {
-        if !value.is_finite() {
+        finite(value)
+    }
+}
+
+impl NdSample for f64 {
+    fn to_f32(self) -> Result<f32> {
+        let value = self as f32;
+        // Rounding to zero could erase a negative PSF tap or a faint observation.
+        if self.abs() > f64::from(f32::MAX) || (value == 0.0 && self != 0.0) {
             return Err(Error::NonFiniteInput);
         }
-        Ok(value)
+        finite(value)
+    }
+
+    fn from_f32(value: f32) -> Result<Self> {
+        finite(value).map(Self::from)
     }
 }
 
 #[cfg(feature = "f16")]
 impl NdSample for half::f16 {
     fn to_f32(self) -> Result<f32> {
-        let value = self.to_f32();
-        if !value.is_finite() {
-            return Err(Error::NonFiniteInput);
-        }
-        Ok(value)
+        finite(Self::to_f32(self))
     }
 
     fn from_f32(value: f32) -> Result<Self> {
-        if !value.is_finite() {
-            return Err(Error::NonFiniteInput);
-        }
-        let value = half::f16::from_f32(value);
-        if !value.to_f32().is_finite() {
-            return Err(Error::NonFiniteInput);
-        }
-        Ok(value)
+        let converted = Self::from_f32(finite(value)?);
+        finite(converted.to_f32())?;
+        Ok(converted)
     }
 }
 
-pub(crate) fn array2_to_f32<T: NdSample>(input: &Array2<T>) -> Result<Array2<f32>> {
-    if input.is_empty() {
-        return Err(Error::EmptyImage);
+/// Convert elements in logical order, even for transposed or reversed axes.
+fn convert<T: Copy, U, D: Dimension>(
+    input: &Array<T, D>,
+    sample: impl Fn(T) -> Result<U>,
+) -> Result<Array<U, D>> {
+    let mut values = Vec::with_capacity(input.len());
+    for &value in input {
+        values.push(sample(value)?);
     }
-    let mut output = Array2::zeros(input.dim());
-    for ((y, x), value) in input.indexed_iter() {
-        output[[y, x]] = value.to_f32()?;
-    }
-    Ok(output.as_standard_layout().to_owned())
+    Array::from_shape_vec(input.raw_dim(), values).map_err(|_| Error::DimensionMismatch)
 }
 
-pub(crate) fn array2_from_f32<T: NdSample>(input: &Array2<f32>) -> Result<Array2<T>> {
-    if input.is_empty() {
-        return Err(Error::EmptyImage);
-    }
-    let mut output = Array2::from_elem(input.dim(), T::from_f32(0.0)?);
-    for ((y, x), value) in input.indexed_iter() {
-        output[[y, x]] = T::from_f32(*value)?;
-    }
-    Ok(output.as_standard_layout().to_owned())
+/// Check shape and samples before allocating solver buffers.
+pub(super) fn array_to_f32<T: NdSample, D: Dimension>(
+    input: &Array<T, D>,
+) -> Result<Cow<'_, Array<f32, D>>> {
+    dims3(input.shape())?;
+    T::NdStorage::input(input)
 }
 
-pub(crate) fn kernel2_from_samples<T: NdSample>(input: &Array2<T>) -> Result<Kernel2D> {
-    let input = array2_to_f32(input)?;
-    Kernel2D::new(input)
+/// Preserve the solver's allocation for single-precision output.
+pub(super) fn array_from_f32<T: NdSample, D: Dimension>(
+    input: Array<f32, D>,
+) -> Result<Array<T, D>> {
+    T::NdStorage::output(input)
+}
+
+/// Keep the existing volume API's distinct error for an empty kernel.
+fn kernel<T: NdSample, D: Dimension>(psf: &Array<T, D>) -> Result<Cow<'_, Array<f32, D>>> {
+    if psf.ndim() == 3 && psf.is_empty() {
+        return Err(Error::InvalidPsf);
+    }
+    let kernel = array_to_f32(psf)?;
+    // Spectral filters require contiguous PSF taps.
+    if !kernel.is_standard_layout() {
+        return Ok(Cow::Owned(kernel.as_standard_layout().into_owned()));
+    }
+    Ok(kernel)
+}
+
+/// Convert once per input and forward the original solver diagnostics.
+pub(super) fn restore<T: NdSample, D: Dimension>(
+    image: &Array<T, D>,
+    psf: &Array<T, D>,
+    run: impl FnOnce(&Array<f32, D>, &Array<f32, D>) -> Result<(Array<f32, D>, SolveReport)>,
+) -> Result<(Array<T, D>, SolveReport)> {
+    let (restored, report) = run(array_to_f32(image)?.as_ref(), kernel(psf)?.as_ref())?;
+    Ok((array_from_f32(restored)?, report))
+}
+
+/// Apply a spectral filter that returns only the restored array.
+pub(super) fn filter<T: NdSample, D: Dimension>(
+    image: &Array<T, D>,
+    psf: &Array<T, D>,
+    run: impl FnOnce(&Array<f32, D>, &Array<f32, D>) -> Result<Array<f32, D>>,
+) -> Result<Array<T, D>> {
+    let restored = run(array_to_f32(image)?.as_ref(), kernel(psf)?.as_ref())?;
+    array_from_f32(restored)
 }

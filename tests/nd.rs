@@ -276,6 +276,134 @@ fn nd_gmle_is_not_worse_than_nd_cmle_on_high_noise_volume() {
     assert!(gmle_mse <= cmle_mse * 1.01 + 1e-6);
 }
 
+#[test]
+fn f64_conversion_checks_inputs_and_kernels_before_rounding() {
+    use nd::NdSample;
+
+    let max = f64::from(f32::MAX);
+    let min = f64::from(f32::from_bits(1));
+    for sample in [min, -min, max, -max, 0.0, -0.0] {
+        assert_eq!(
+            f64::from(sample.to_f32().unwrap()).to_bits(),
+            sample.to_bits()
+        );
+    }
+    let image = Array2::ones((3, 4));
+    let volume = Array3::ones((2, 3, 4));
+    for invalid in [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        max.next_up(),
+        -max.next_up(),
+        min / 2.0,
+        -min / 2.0,
+    ] {
+        let mut psf = Array2::ones((1, 3));
+        psf[(0, 2)] = invalid;
+        assert_eq!(
+            nd::known_psf::cmle(&image, &psf).unwrap_err(),
+            Error::NonFiniteInput
+        );
+        assert_eq!(
+            nd::blind::maximum_likelihood(&image, &psf).unwrap_err(),
+            Error::NonFiniteInput
+        );
+
+        let bad = psf.insert_axis(Axis(0));
+        let delta = Array3::ones((1, 1, 1));
+        assert_eq!(
+            nd::microscopy::cgls(&bad, &delta).unwrap_err(),
+            Error::NonFiniteInput
+        );
+        assert_eq!(
+            nd::microscopy::wiener(&volume, &bad).unwrap_err(),
+            Error::NonFiniteInput
+        );
+    }
+    let empty = Array3::zeros((0, 2, 3));
+    assert_eq!(
+        nd::microscopy::gmle(&volume, &empty).unwrap_err(),
+        Error::InvalidPsf
+    );
+    assert_eq!(
+        nd::microscopy::gmle(&empty, &volume).unwrap_err(),
+        Error::EmptyImage
+    );
+}
+
+#[test]
+fn strided_volumes_keep_axis_order_and_solver_diagnostics() {
+    let mut image =
+        Array3::from_shape_fn((7, 5, 3), |(x, y, z)| (x + y * 7 + z * 35) as f32 / 100.0);
+    image.swap_axes(0, 2);
+    image.invert_axis(Axis(1));
+    let mut psf = Array3::from_shape_fn((3, 1, 3), |(x, _, z)| (1 + x + 3 * z) as f32);
+    psf.swap_axes(0, 2);
+    psf.invert_axis(Axis(0));
+    let config = RichardsonLucy::new()
+        .iterations(4)
+        .collect_history(true)
+        .damping(Some(0.025));
+    let (expected, report) = nd::microscopy::richardson_lucy_with(
+        &image.as_standard_layout().to_owned(),
+        &psf.as_standard_layout().to_owned(),
+        &config,
+    )
+    .unwrap();
+    assert!(!report.residual_history.is_empty());
+    let (restored, actual) =
+        nd::microscopy::damped_richardson_lucy_with(&image, &psf, &config).unwrap();
+    assert_eq!(restored, expected);
+    assert_eq!(actual, report);
+    let (double, actual) = nd::microscopy::damped_richardson_lucy_with(
+        &image.mapv(f64::from),
+        &psf.mapv(f64::from),
+        &config,
+    )
+    .unwrap();
+    assert_eq!(double, expected.mapv(f64::from));
+    assert_eq!(actual, report);
+}
+
+#[test]
+fn blind_f64_arrays_preserve_the_estimated_psf_and_report() {
+    let image = checkerboard_2d((12, 16), 4, 0.0, 1.0).unwrap();
+    let psf = uniform((3, 3)).unwrap().into_inner();
+    let double = image.mapv(f64::from);
+    let taps = psf.mapv(f64::from);
+    for (single, double) in [
+        (
+            nd::blind::richardson_lucy(&image, &psf),
+            nd::blind::richardson_lucy(&double, &taps),
+        ),
+        (
+            nd::blind::maximum_likelihood(&image, &psf),
+            nd::blind::maximum_likelihood(&double, &taps),
+        ),
+    ] {
+        let (single, double) = (single.unwrap(), double.unwrap());
+        assert_eq!(double.image, single.image.mapv(f64::from));
+        assert_eq!(double.psf.as_array(), single.psf.as_array());
+        assert_eq!(double.report, single.report);
+    }
+}
+
+#[cfg(feature = "f16")]
+#[test]
+fn volume_conversion_rejects_half_overflow_after_range_handling() {
+    use deconvolution::{Boundary, RangePolicy};
+    use half::f16;
+
+    let image = ndarray::array![[[f16::MAX, f16::ZERO]]];
+    let psf = ndarray::array![[[f16::ONE, f16::from_f32(2.0)]]];
+    let config = Wiener::new().boundary(Boundary::Periodic).nsr(0.0);
+    let restore = |config: &Wiener| nd::microscopy::wiener_with(&image, &psf, config);
+    assert_eq!(restore(&config).unwrap_err(), Error::NonFiniteInput);
+    let clamped = restore(&config.range_policy(RangePolicy::Clamp01)).unwrap();
+    assert_eq!(clamped, ndarray::array![[[f16::ONE, f16::ZERO]]]);
+}
+
 fn add_poisson_noise_volume_slicewise(
     volume: &Array3<f32>,
     peak: f32,

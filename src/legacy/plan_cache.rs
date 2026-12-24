@@ -107,6 +107,6 @@ mod tests {
         let error = cache
             .process(2, FftDirection::Forward, &mut line)
             .unwrap_err();
-        assert_eq!(error.to_string(), "input contains non-finite values");
+        assert_eq!(error, crate::Error::NonFiniteInput);
     }
 }

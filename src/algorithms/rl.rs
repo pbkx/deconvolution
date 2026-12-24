@@ -107,6 +107,13 @@ impl Default for RichardsonLucy {
 }
 
 impl RichardsonLucy {
+    /// Preserve an explicit threshold or supply the damped solver's default.
+    pub(crate) fn damped(&self) -> Self {
+        let mut config = self.clone();
+        config.damping.get_or_insert(DEFAULT_DAMPING);
+        config
+    }
+
     /// Create a Richardson-Lucy config with default Poisson EM settings.
     pub fn new() -> Self {
         Self::default()
@@ -471,9 +478,7 @@ pub fn damped_richardson_lucy_with(
     psf: &Kernel2D,
     config: &RichardsonLucy,
 ) -> Result<(DynamicImage, SolveReport)> {
-    let mut config = config.clone();
-    config.damping.get_or_insert(DEFAULT_DAMPING);
-    run_image(image, psf, &config)
+    run_image(image, psf, &config.damped())
 }
 
 /// Restore an image with Richardson-Lucy and total variation regularization.

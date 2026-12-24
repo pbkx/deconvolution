@@ -3,7 +3,7 @@
 use image::DynamicImage;
 use ndarray::Array2;
 
-use crate::algorithms::richardson_lucy_array2_with;
+use crate::algorithms::run_array;
 use crate::core::diagnostics::history_value;
 use crate::core::grid::volume;
 use crate::core::ops::relative_change;
@@ -391,7 +391,7 @@ pub fn parametric_with(
         if let Some(boundary) = config.boundary {
             solver = solver.boundary(boundary);
         }
-        let (restored, _) = richardson_lucy_array2_with(observed, &estimate.psf, &solver)?;
+        let (restored, _) = run_array(observed, estimate.psf.as_array(), &solver)?;
         Ok(BlindOutput {
             image: restored,
             psf: estimate.psf,

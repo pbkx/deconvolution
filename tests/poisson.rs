@@ -226,7 +226,7 @@ fn negative_observations_are_clipped_before_the_noise_model() {
 fn even_a_weakly_exposed_pixel_receives_its_update() {
     // Only the weak central tap sees the first pixel. Its exposure divides
     // out exactly, so the first update doubles the flat starting value.
-    let image = array![[2., 0.]];
+    let image = array![[2.0_f32, 0.]];
     let psf = array![[1., 1e-6, 0.]];
     let config = RichardsonLucy::new()
         .iterations(1)
@@ -447,7 +447,7 @@ fn zero_boundary_excludes_impossible_observations_from_the_update() {
 fn positive_predictions_survive_extremely_low_exposure() {
     // The center tap is the only light path to a one-pixel frame. A
     // fixed six-decade ceiling on the EM ratio would discard this signal.
-    let weak = 1e-25;
+    let weak = 1e-25_f32;
     let cfg = RichardsonLucy::new().iterations(1).boundary(Boundary::Zero);
     let data = array![[weak]];
     let kernel = array![[1., weak]];

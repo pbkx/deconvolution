@@ -1141,6 +1141,38 @@ fn refine_product(
     }
 }
 
+/// Detect a point blur on the transform grid, including taps that coincide
+/// after periodic folding. The inverse samples the observation at this lag.
+pub(crate) fn point_lag(samples: &[f32], kernel: Dims, grid: Dims) -> Option<Dims> {
+    // Signed taps at different lags may cancel after folding. Use the same
+    // compensated sums as the FFT for an oversized kernel with mixed signs.
+    if kernel.iter().zip(grid).any(|(&k, n)| k > n)
+        && samples.iter().any(|&v| v < 0.0)
+        && samples.iter().any(|&v| v > 0.0)
+    {
+        let mut folded = Vec::new();
+        kernel_grid(
+            samples,
+            kernel,
+            grid,
+            [true; 3],
+            &mut folded,
+            &mut Vec::new(),
+            |_| true,
+        );
+        let mut active = folded.iter().enumerate().filter(|(_, tap)| **tap != 0.0);
+        let (index, _) = active.next()?;
+        return active.next().is_none().then(|| unravel(index, grid));
+    }
+
+    let mut taps = samples.iter().enumerate().filter(|(_, tap)| **tap != 0.0);
+    let position = lag_position(taps.next()?.0, kernel, grid, [true; 3]);
+    if taps.all(|(i, _)| lag_position(i, kernel, grid, [true; 3]) == position) {
+        return Some(unravel(position, grid));
+    }
+    None
+}
+
 /// Transform a centered kernel on a periodic grid without changing its gain.
 ///
 /// The same lag mapping and compensated folding apply to blur kernels and

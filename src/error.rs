@@ -24,8 +24,9 @@ pub enum Error {
     /// The input image uses a pixel type this crate cannot restore.
     #[error("unsupported pixel type")]
     UnsupportedPixelType,
-    /// Input data contains `NaN` or infinite values.
-    #[error("input contains non-finite values")]
+    /// A sample is non-finite or outside the supported conversion range.
+    /// See [`crate::nd::NdSample`] for array conversion limits.
+    #[error("sample is non-finite or outside the supported range")]
     NonFiniteInput,
     /// The configured solver stopped without satisfying its convergence checks.
     #[error("solver failed to converge")]

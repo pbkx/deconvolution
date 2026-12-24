@@ -221,36 +221,35 @@
 //!
 //! ## ndarray Workflows
 //!
-//! The public [`nd`] module exposes array-first workflows for users who already
-//! work in ndarray or need 3D volumes. Enable the optional `f16` feature to
-//! pass `half::f16` arrays into the 2D ndarray API while keeping computation in
-//! `f32`.
+//! The array solvers accept `f32` and `f64`, plus `half::f16` with the optional
+//! `f16` feature. Use the same sample type for the data and PSF. Restored arrays
+//! keep that type and shape. Inputs and results have at most `f32` precision.
+//! Use a suffix such as `1.0_f32` in array literals to select single precision.
+//! Non-finite samples, overflow, and nonzero `f64` inputs that round to zero
+//! return [`Error::NonFiniteInput`].
 //!
-//! 2D known-PSF methods in [`nd::known_psf`]:
+//! Use [`nd::known_psf`] for images in `(height, width)` order and [`nd::microscopy`]
+//! for volumes in `(depth, height, width)` order. Both modules provide the same
+//! methods and an explicit `_with` variant for each.
 //!
 //! - [`nd::known_psf::wiener`], [`nd::known_psf::unsupervised_wiener`]
-//! - [`nd::known_psf::richardson_lucy`],
+//! - [`nd::known_psf::regularized_inverse_filter`],
+//!   [`nd::known_psf::tikhonov_inverse_filter`]
+//! - [`nd::known_psf::richardson_lucy`], [`nd::known_psf::damped_richardson_lucy`],
 //!   [`nd::known_psf::richardson_lucy_tv`]
+//! - [`nd::known_psf::cmle`], [`nd::known_psf::gmle`], [`nd::known_psf::qmle`]
 //! - [`nd::known_psf::landweber`], [`nd::known_psf::van_cittert`],
 //!   [`nd::known_psf::tikhonov_miller`], [`nd::known_psf::ictm`]
-//! - [`nd::known_psf::nnls`], [`nd::known_psf::bvls`]
-//! - [`nd::known_psf::ista`], [`nd::known_psf::fista`]
-//! - [`nd::known_psf::mrnsd`], [`nd::known_psf::cgls`],
-//!   [`nd::known_psf::wpl`], [`nd::known_psf::hybr`]
+//! - [`nd::known_psf::nnls`], [`nd::known_psf::bvls`], [`nd::known_psf::ista`],
+//!   [`nd::known_psf::fista`]
+//! - [`nd::known_psf::mrnsd`], [`nd::known_psf::cgls`], [`nd::known_psf::wpl`],
+//!   [`nd::known_psf::hybr`]
 //!
-//! Blind methods in [`nd::blind`]:
+//! A one-slice volume uses image defaults. Use the correct array rank for
+//! explicit padding and custom regularizers even with one slice.
 //!
-//! - [`nd::blind::richardson_lucy`]
-//! - [`nd::blind::maximum_likelihood`]
-//!
-//! 3D and microscopy methods in [`nd::microscopy`]:
-//!
-//! - [`nd::microscopy::wiener`]
-//! - [`nd::microscopy::richardson_lucy`]
-//! - [`nd::microscopy::richardson_lucy_tv`]
-//! - [`nd::microscopy::cmle`]
-//! - [`nd::microscopy::gmle`]
-//! - [`nd::microscopy::qmle`]
+//! For blind restoration of a 2D array, use [`nd::blind::richardson_lucy`] or
+//! [`nd::blind::maximum_likelihood`]. The estimated PSF has `f32` taps.
 //!
 //! ## Preprocessing
 //!
@@ -293,7 +292,7 @@
 //! ## Optional rayon Integration
 //!
 //! `rayon` is enabled by default. The optional `f16` feature adds `half::f16`
-//! input/output support for the 2D ndarray API; computation remains in `f32`.
+//! input and output support for both 2D and 3D array solvers.
 //!
 //! ```toml
 //! [features]

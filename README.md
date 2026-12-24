@@ -343,33 +343,30 @@ Parametric PSF families:
 
 ### ndarray Workflows
 
-The public `nd` module exposes array-first workflows for users who already work
-in ndarray or need 3D volumes.
-Enable the optional `f16` feature to pass `half::f16` arrays into the 2D
-ndarray API while keeping computation in `f32`.
+The array solvers accept `f32` and `f64`, plus `half::f16` with the optional
+`f16` feature. Use the same sample type for the data and PSF. Restored arrays
+keep that type and shape. Inputs and results have at most `f32` precision.
+Use a suffix such as `1.0_f32` in array literals to select single precision.
+Non-finite samples, overflow, and nonzero `f64` inputs that round to zero
+return `Error::NonFiniteInput`.
 
-2D known-PSF methods in `nd::known_psf`:
+Use `nd::known_psf` for images in `(height, width)` order and `nd::microscopy`
+for volumes in `(depth, height, width)` order. Both modules provide the same
+methods and an explicit `_with` variant for each.
 
 - `wiener`, `unsupervised_wiener`
-- `richardson_lucy`, `richardson_lucy_tv`
+- `regularized_inverse_filter`, `tikhonov_inverse_filter`
+- `richardson_lucy`, `damped_richardson_lucy`, `richardson_lucy_tv`
+- `cmle`, `gmle`, `qmle`
 - `landweber`, `van_cittert`, `tikhonov_miller`, `ictm`
-- `nnls`, `bvls`
-- `ista`, `fista`
+- `nnls`, `bvls`, `ista`, `fista`
 - `mrnsd`, `cgls`, `wpl`, `hybr`
 
-Blind methods in `nd::blind`:
+A one-slice volume uses image defaults. Use the correct array rank for
+explicit padding and custom regularizers even with one slice.
 
-- `richardson_lucy`
-- `maximum_likelihood`
-
-3D and microscopy methods in `nd::microscopy`:
-
-- `wiener`
-- `richardson_lucy`
-- `richardson_lucy_tv`
-- `cmle`
-- `gmle`
-- `qmle`
+For blind restoration of a 2D array, use `nd::blind::richardson_lucy` or
+`nd::blind::maximum_likelihood`. The estimated PSF has `f32` taps.
 
 ### Preprocessing
 
@@ -418,7 +415,7 @@ Synthetic fixtures:
 ### Optional rayon Integration
 
 `rayon` is enabled by default. The optional `f16` feature adds `half::f16`
-input/output support for the 2D ndarray API; computation remains in `f32`.
+input and output support for both 2D and 3D array solvers.
 
 ```toml
 [features]

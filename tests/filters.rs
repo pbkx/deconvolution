@@ -8,9 +8,12 @@ use deconvolution::optimization::Nnls;
 use deconvolution::psf::basic::{gaussian2d, motion_linear};
 use deconvolution::simulate::blur::{blur_3d_with, blur_with};
 use deconvolution::simulate::noise::add_gaussian_noise;
-use deconvolution::spectral::{self, UnsupervisedWiener, Wiener, wiener};
+use deconvolution::spectral::{
+    self, RegOperator2D, RegOperator3D, RegularizedInverseFilter, TikhonovInverseFilter,
+    UnsupervisedWiener, Wiener, wiener,
+};
 use deconvolution::{
-    Boundary, ChannelMode, Error, Kernel2D, Kernel3D, Padding, RangePolicy, Transfer2D,
+    Boundary, ChannelMode, Error, Kernel2D, Kernel3D, Padding, RangePolicy, Transfer2D, Transfer3D,
 };
 use image::{DynamicImage, ImageBuffer, Luma, Rgb, Rgba};
 use ndarray::{Array2, Array3, Axis, Slice, array};
@@ -415,6 +418,18 @@ fn spectral_outputs_are_clipped_before_narrowing() {
     let config = config.range_policy(RangePolicy::Clamp01);
     assert_eq!(run(&config).unwrap(), array![[1., 0.]]);
 
+    let inverse = RegularizedInverseFilter::new()
+        .padding(Padding::None)
+        .lambda(0.0);
+    let restore = |config: &RegularizedInverseFilter<'_>| {
+        known_psf::regularized_inverse_filter_with(&input, kernel.as_array(), config)
+    };
+    assert_eq!(restore(&inverse).unwrap_err(), Error::NonFiniteInput);
+    assert_eq!(
+        restore(&inverse.range_policy(RangePolicy::Clamp01)).unwrap(),
+        array![[1., 0.]]
+    );
+
     let image = DynamicImage::ImageRgb32F(ImageBuffer::from_fn(2, 1, |x, _| {
         Rgb([input[[0, x as usize]]; 3])
     }));
@@ -474,5 +489,196 @@ fn fitting_with_history_keeps_the_same_solution_and_stopping_point() {
         report.objective_history.clear();
         report.residual_history.clear();
         assert_eq!(report, expected);
+    }
+}
+
+#[test]
+fn regularized_inverse_filters_restore_volumes() {
+    let (sharp, image, psf) = widefield();
+    let before = volume_mse(&image, &sharp);
+    let restore = |config: &RegularizedInverseFilter<'_>| {
+        volume::regularized_inverse_filter_with(&image, psf.as_array(), config)
+    };
+    let curvature = restore(&RegularizedInverseFilter::new()).unwrap();
+    assert!(volume_mse(&curvature, &sharp) < 0.5 * before);
+    let config = TikhonovInverseFilter::new();
+    let intensity = volume::tikhonov_inverse_filter_with(&image, psf.as_array(), &config).unwrap();
+    assert!(volume_mse(&intensity, &sharp) < 0.5 * before);
+
+    // The built-in Laplacian includes the depth axis.
+    let mut stencil = Array3::zeros((3, 3, 3));
+    for index in [
+        (0, 1, 1),
+        (2, 1, 1),
+        (1, 0, 1),
+        (1, 2, 1),
+        (1, 1, 0),
+        (1, 1, 2),
+    ] {
+        stencil[index] = -1.0;
+    }
+    stencil[(1, 1, 1)] = 6.0;
+    let stencil = Kernel3D::new(stencil).unwrap();
+    let custom = RegOperator3D::CustomKernel(&stencil);
+    let config = RegularizedInverseFilter::new().regularizer_3d(custom);
+    assert!(max_error(&restore(&config).unwrap(), &curvature) < 1e-4);
+
+    let flat = Kernel2D::new(Array2::ones((3, 3))).unwrap();
+    let config = RegularizedInverseFilter::new().regularizer(RegOperator2D::CustomKernel(&flat));
+    assert_eq!(restore(&config).unwrap_err(), Error::DimensionMismatch);
+}
+
+#[test]
+fn inverse_filters_check_custom_operator_and_padding_rank_even_for_one_slice() {
+    let image = array![[1.0_f64, 3.0]];
+    let kernel = array![[1.0]];
+    let slice = image.clone().insert_axis(Axis(0));
+    let psf = kernel.clone().insert_axis(Axis(0));
+    let solve_2d = |config: &RegularizedInverseFilter<'_>| {
+        known_psf::regularized_inverse_filter_with(&image, &kernel, config)
+    };
+    let solve_3d = |config: &RegularizedInverseFilter<'_>| {
+        volume::regularized_inverse_filter_with(&slice, &psf, config)
+    };
+    let two = RegularizedInverseFilter::new().padding(Padding::Explicit2(1, 2));
+    let three = RegularizedInverseFilter::new().padding(Padding::Explicit3(1, 1, 2));
+    assert_eq!(solve_2d(&three).unwrap_err(), Error::InvalidParameter);
+    assert_eq!(solve_3d(&two).unwrap_err(), Error::InvalidParameter);
+
+    let flat = Transfer2D::new(Array2::ones(image.dim())).unwrap();
+    let deep = Transfer3D::new(Array3::ones(slice.dim())).unwrap();
+    let two = two.regularizer(RegOperator2D::CustomTransfer(&flat));
+    let three = three.regularizer_3d(RegOperator3D::CustomTransfer(&deep));
+    let expected = known_psf::tikhonov_inverse_filter(&image, &kernel).unwrap();
+    assert_eq!(solve_2d(&two).unwrap(), expected);
+    assert_eq!(solve_3d(&three).unwrap(), expected.insert_axis(Axis(0)));
+
+    let config = RegularizedInverseFilter::new().regularizer(RegOperator2D::CustomTransfer(&flat));
+    assert_eq!(solve_3d(&config).unwrap_err(), Error::DimensionMismatch);
+    let config =
+        RegularizedInverseFilter::new().regularizer_3d(RegOperator3D::CustomTransfer(&deep));
+    assert_eq!(solve_2d(&config).unwrap_err(), Error::DimensionMismatch);
+    let stencil = Kernel3D::new(Array3::ones((1, 1, 1))).unwrap();
+    let config =
+        RegularizedInverseFilter::new().regularizer_3d(RegOperator3D::CustomKernel(&stencil));
+    assert_eq!(solve_2d(&config).unwrap_err(), Error::DimensionMismatch);
+}
+
+#[test]
+fn volume_penalties_have_the_expected_gain_along_depth() {
+    // The alternating component has Laplacian eigenvalue 4 and mean zero.
+    let image = array![[[1.0_f32]], [[3.0]], [[1.0]], [[3.0]]];
+    let delta = array![[[1.0]]];
+    let expected = |penalty: f32| image.mapv(|x| 2.0 + (x - 2.0) / (1.0 + penalty));
+    let curvature = RegularizedInverseFilter::new().padding(Padding::None);
+    let result = volume::regularized_inverse_filter_with(&image, &delta, &curvature).unwrap();
+    assert!(max_error(&result, &expected(16.0 * 0.001)) < 5e-7);
+    let result = volume::tikhonov_inverse_filter(&image, &delta).unwrap();
+    assert!(max_error(&result, &expected(0.003)) < 5e-7);
+}
+
+#[test]
+fn small_penalties_can_have_visible_effects_beside_bright_samples() {
+    // With two samples there is a single non-DC mode. The dark sample
+    // receives mean * penalty / (1 + penalty), even if 1 + penalty rounds to 1.
+    let bright = 1e20_f32;
+    let image = array![[bright, 0.0]];
+    let delta = array![[0.0_f32, 7.0, 0.0]];
+    let depth = array![[[bright]], [[0.0]]];
+    let kernel = array![[[7.0_f32]]];
+    let custom = Kernel2D::new(array![[1.0]]).unwrap();
+    let transfer = Transfer3D::new(Array3::ones(depth.dim())).unwrap();
+    for (flat, axial, power) in [
+        (
+            RegOperator2D::CustomKernel(&custom),
+            RegOperator3D::CustomTransfer(&transfer),
+            1.0,
+        ),
+        (RegOperator2D::Gradient, RegOperator3D::Gradient, 4.0),
+        (RegOperator2D::Laplacian, RegOperator3D::Laplacian, 16.0),
+    ] {
+        for weight in [0.0_f32, 1e-20, 1e-10, 0.125, 1e20] {
+            let p = f64::from(weight) * power;
+            let expected = (0.5 * f64::from(bright) * p / (1.0 + p)) as f32;
+            let config = RegularizedInverseFilter::new()
+                .padding(Padding::None)
+                .lambda(weight);
+            let a = known_psf::regularized_inverse_filter_with(
+                &image,
+                &delta,
+                &config.regularizer(flat),
+            )
+            .unwrap();
+            let b = volume::regularized_inverse_filter_with(
+                &depth,
+                &kernel,
+                &config.regularizer_3d(axial),
+            )
+            .unwrap();
+            for value in [a[[0, 1]], b[[1, 0, 0]]] {
+                assert!(
+                    (value - expected).abs() <= f32::EPSILON * expected,
+                    "{weight}, {power}: {value} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inverse_filters_undo_point_shifts_without_mixing_bright_and_faint_samples() {
+    let image = Array3::from_shape_fn((3, 4, 83), |(z, y, x)| {
+        if (z, y, x) == (1, 2, 7) {
+            1e29_f32
+        } else {
+            (1 + z * 400 + y * 83 + x) as f32
+        }
+    });
+    // The origin of this even kernel is (1, 1, 2), so the lag is (-1, 1, -2).
+    let mut psf = Array3::zeros((2, 3, 4));
+    psf[[0, 2, 0]] = 3.0;
+    for boundary in [Boundary::Periodic, Boundary::Zero] {
+        let expected = Array3::from_shape_fn(image.dim(), |(z, y, x)| {
+            if boundary == Boundary::Zero && (z == 0 || y == 3 || x < 2) {
+                0.0
+            } else {
+                image[[(z + 2) % 3, (y + 1) % 4, (x + 81) % 83]]
+            }
+        });
+        let config = RegularizedInverseFilter::new()
+            .lambda(0.0)
+            .boundary(boundary);
+        assert_eq!(
+            volume::regularized_inverse_filter_with(&image, &psf, &config).unwrap(),
+            expected
+        );
+        let config = TikhonovInverseFilter::new().lambda(0.0).boundary(boundary);
+        assert_eq!(
+            volume::tikhonov_inverse_filter_with(&image, &psf, &config).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn folded_taps_and_a_custom_dc_weight_preserve_the_nonzero_mode() {
+    let image = array![[1e20_f64, 0.0]];
+    // Only the alternating mode acts on the centered observation.
+    let weights = Transfer2D::new(array![[
+        Complex32::new(1e20, 0.0),
+        Complex32::new(1.0, 0.0)
+    ]])
+    .unwrap();
+    let config = RegularizedInverseFilter::new()
+        .regularizer(RegOperator2D::CustomTransfer(&weights))
+        .lambda(1e-20)
+        .padding(Padding::None);
+    for psf in [
+        array![[1.0]],
+        array![[1.0, 0.0, 2.0, 0.0, 1.0]],
+        array![[1.0, 1.0, 2.0, -1.0, 1.0]],
+    ] {
+        let restored = known_psf::regularized_inverse_filter_with(&image, &psf, &config).unwrap();
+        assert!((restored[[0, 1]] - 0.5).abs() < 1e-6);
     }
 }

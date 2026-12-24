@@ -89,7 +89,7 @@ fn even_kernel_updates_use_both_exposures_at_a_zero_boundary() {
     // Hx = [(x0+x1)/2, (x1+x2)/2, x2/2]. The first column of H has
     // half exposure. For the PSF transpose the two columns are [x1,x2,0]
     // and [x0,x1,x2], so the tap exposures differ too.
-    let image = array![[2., 4., 1.]];
+    let image = array![[2.0_f32, 4., 1.]];
     let initial = array![[0.5, 0.5]];
     let config = BlindRichardsonLucy::new()
         .boundary(Boundary::Zero)
@@ -118,7 +118,7 @@ fn weakly_exposed_pixels_are_updated_and_unreachable_counts_do_not_leak() {
         .iterations(1);
     // The first scene sample reaches only the first count, through a
     // weight of 1e-8. Its update factor is still approximately two.
-    let image = array![[2., 1., 1.]];
+    let image = array![[2.0_f32, 1., 1.]];
     let result = nd::blind::richardson_lucy_with(&image, &array![[1., 1e-8]], &config).unwrap();
     assert!((result.image[[0, 0]] - 4.).abs() < 1e-6);
 

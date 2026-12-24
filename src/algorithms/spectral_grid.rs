@@ -148,13 +148,53 @@ impl SpectralGrid {
             return Ok(SpectralFilter::Uniform {
                 signal: gain.re,
                 mean: 1.0 - gain.re,
+                lag: [0; 3],
             });
         }
         let prediction = (self.boundary.is_none() && self.dims != self.image).then_some(transfer);
         Ok(SpectralFilter::Spectrum {
             response: filter,
             prediction,
+            add_input: false,
+            lag: [0; 3],
         })
+    }
+
+    /// A point blur only shifts the observation. Regularize its deviations
+    /// from the mean, then undo the shift by indexing the padded grid.
+    pub(crate) fn regularized_point(&self, lag: Dims, penalties: &mut [f64]) -> SpectralFilter {
+        // Without padding, the centered observation has exactly zero DC.
+        // A custom DC penalty must not affect any nonzero frequency.
+        if self.image == self.dims && penalties.len() > 1 {
+            penalties[0] = penalties[1];
+        }
+        let estimate = self.boundary.is_none() && self.dims != self.image;
+        if penalties.iter().all(|&p| p == penalties[0])
+            && (lag == [0; 3] || !estimate || penalties[0] == 0.0)
+        {
+            return SpectralFilter::point(lag, penalties[0]);
+        }
+
+        // When the correction is the smaller term at every frequency, apply
+        // -p/(1+p) to the deviations and add the observation in sample space.
+        // For strong suppression compute the retained signal directly instead.
+        let add_input = penalties.iter().all(|&p| p <= 1.0);
+        let gain = |&p: &f64| Complex64::from(1.0 / (1.0 + p));
+        let prediction = estimate.then(|| penalties.iter().map(gain).collect());
+        let response = if add_input {
+            penalties
+                .iter()
+                .map(|&p| Complex64::from(-p / (1.0 + p)))
+                .collect()
+        } else {
+            penalties.iter().map(gain).collect()
+        };
+        SpectralFilter::Spectrum {
+            response,
+            prediction,
+            add_input,
+            lag,
+        }
     }
 
     /// Multiply the spectrum of the extended image by `response`, and crop.
@@ -167,12 +207,29 @@ impl SpectralGrid {
     /// repeatedly take the values that the restored scene predicts for them.
     pub(crate) fn filter(&self, values: &[f32], filter: &SpectralFilter) -> Result<Vec<f64>> {
         let mean = sum(values) / values.len() as f64;
-        let (response, prediction) = match filter {
+        let (response, prediction, add_input, lag) = match filter {
             SpectralFilter::Uniform {
                 signal,
                 mean: weight,
+                lag,
             } => {
                 let offset = weight * mean;
+                if *lag != [0; 3] && self.dims == self.image {
+                    let [_, height, width] = self.image;
+                    return Ok(self
+                        .shifted(*lag)
+                        .map(|[z, y, x]| {
+                            signal.mul_add(f64::from(values[(z * height + y) * width + x]), offset)
+                        })
+                        .collect());
+                }
+                if *lag != [0; 3] {
+                    let padded = self.padded(values);
+                    return Ok(self
+                        .shifted(*lag)
+                        .map(|pos| signal.mul_add(padded[pos], offset))
+                        .collect());
+                }
                 return Ok(values
                     .iter()
                     .map(|&v| signal.mul_add(f64::from(v), offset))
@@ -181,23 +238,59 @@ impl SpectralGrid {
             SpectralFilter::Spectrum {
                 response,
                 prediction,
-            } => (response, prediction),
+                add_input,
+                lag,
+            } => (response, prediction, *add_input, *lag),
         };
-        let mut padded = match self.boundary {
-            Some(boundary) => self.extend(values, boundary),
-            None => self.blend(values),
-        };
+        let mut padded = self.padded(values);
+        // Keep the original samples when adding a correction. Subtracting and
+        // then restoring a bright mean can erase a much fainter neighbor.
+        let shifted = (lag != [0; 3] && add_input)
+            .then(|| self.shifted(lag).map(|pos| padded[pos]).collect::<Vec<_>>());
         padded -= mean;
         let mut workspace = FftWorkspace::default();
         if let Some(prediction) = prediction {
             self.fill_surroundings(&mut padded, prediction, &mut workspace)?;
         }
         let filtered = self.multiply(&padded, response, &mut workspace)?;
+        if lag != [0; 3] {
+            let front = self.front();
+            let outside =
+                |pos: Dims| (0..3).any(|a| !(front[a]..front[a] + self.image[a]).contains(&pos[a]));
+            let mut frame = shifted.unwrap_or_else(|| vec![mean; values.len()]);
+            for (sample, pos) in frame.iter_mut().zip(self.shifted(lag)) {
+                // Only missing samples have changed since the initial extension.
+                if add_input && prediction.is_some() && outside(pos) {
+                    *sample = padded[pos] + mean;
+                }
+                *sample += filtered[pos];
+            }
+            return Ok(frame);
+        }
         Ok(filtered
             .slice_each_axis(|axis| self.window(axis))
             .iter()
-            .map(|value| value + mean)
+            .zip(values)
+            .map(|(value, &input)| value + if add_input { f64::from(input) } else { mean })
             .collect())
+    }
+
+    /// Start with a known extension or a smooth interpolation of missing data.
+    fn padded(&self, values: &[f32]) -> Array3<f64> {
+        match self.boundary {
+            Some(boundary) => self.extend(values, boundary),
+            None => self.blend(values),
+        }
+    }
+
+    /// Source coordinates for a frame shifted on the periodic transform grid.
+    fn shifted(&self, lag: Dims) -> impl Iterator<Item = Dims> {
+        let front = self.front();
+        ndarray::indices(self.image)
+            .into_iter()
+            .map(move |(z, y, x)| {
+                [0, 1, 2].map(|a| ([z, y, x][a] + front[a] + lag[a]) % self.dims[a])
+            })
     }
 
     /// Multiply the spectrum of `input` by `factor`.
@@ -344,6 +437,8 @@ pub(crate) enum SpectralFilter {
         signal: f64,
         /// Weight applied to the frame mean.
         mean: f64,
+        /// Offset of a point blur in periodic grid coordinates.
+        lag: Dims,
     },
     /// Packed response for a frequency-dependent gain.
     Spectrum {
@@ -351,6 +446,10 @@ pub(crate) enum SpectralFilter {
         response: Vec<Complex64>,
         /// Gain followed by the blur, needed only for missing exterior samples.
         prediction: Option<Vec<Complex64>>,
+        /// Add the original sample when the response represents a correction.
+        add_input: bool,
+        /// Offset applied after filtering a point blur.
+        lag: Dims,
     },
 }
 
@@ -358,8 +457,14 @@ impl SpectralFilter {
     /// Shrink deviations from the mean for an identity blur. Computing both
     /// weights directly retains a very small penalty even if 1 + penalty rounds to 1.
     pub(crate) fn identity_blur(penalty: f64) -> Self {
+        Self::point([0; 3], penalty)
+    }
+
+    /// Apply a uniform penalty after undoing a cyclic translation.
+    pub(crate) fn point(lag: Dims, penalty: f64) -> Self {
         let denominator = 1.0 + penalty;
         Self::Uniform {
+            lag,
             signal: 1.0 / denominator,
             mean: penalty / denominator,
         }

@@ -10,9 +10,9 @@ use ndarray::{Array, Dimension};
 
 use super::convert::{Planar, read_planar, write_planar};
 use super::diagnostics::{SolveReport, merge_reports};
-use super::grid::Dims;
+use super::grid::{Dims, dims3};
 use super::ops::compensated_sum;
-use super::validate::{finite, from_buffer, to_buffer};
+use super::validate::{finite, from_buffer};
 use crate::{ChannelMode, Error, RangePolicy, Result};
 
 /// Rec. 709 luminance weights.
@@ -251,10 +251,14 @@ where
     T: Copy + Into<f64>,
     S: FnMut(Channel<'_>) -> Result<(Vec<T>, SolveReport)>,
 {
-    let (values, dims) = to_buffer(image)?;
+    let dims = dims3(image.shape())?;
+    // Borrow contiguous observations, including already converted volumes.
+    let standard = image.as_standard_layout();
+    let values = standard.as_slice().ok_or(Error::DimensionMismatch)?;
+    finite(values)?;
     let range = output.range(None)?;
     let (restored, report) = solve(Channel {
-        values: &values,
+        values,
         dims,
         sample_max: None,
     })?;
@@ -380,6 +384,21 @@ mod tests {
         output.bounds = (0.25, 0.75);
         let err = restore_image::<_, f32>(&image, output, |_| unreachable!()).unwrap_err();
         assert_eq!(err, Error::InvalidParameter);
+    }
+
+    #[test]
+    fn contiguous_array_views_use_only_the_visible_samples() {
+        // The owned slice starts after a non-finite sample in the same allocation.
+        let mut input = array![[f32::NAN, 0.0], [1.0, 2.0]];
+        input.slice_axis_inplace(ndarray::Axis(0), ndarray::Slice::from(1..));
+        let output = Output::new(ChannelMode::Independent, RangePolicy::PreserveInput);
+        let (result, _) = restore_array(&input, output, |channel| {
+            assert_eq!(channel.values.as_ptr(), input.as_ptr());
+            assert_eq!(channel.values, [1.0, 2.0]);
+            Ok((channel.values.to_vec(), report()))
+        })
+        .unwrap();
+        assert_eq!(result, input);
     }
 
     #[test]

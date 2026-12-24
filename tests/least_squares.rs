@@ -173,7 +173,7 @@ fn reports_describe_the_accepted_update() {
 
 #[test]
 fn a_zero_hybrid_weight_preserves_small_samples_beside_bright_ones() {
-    let image = array![[1.0, 1e-20, 1e20, -2.0]];
+    let image = array![[1.0_f32, 1e-20, 1e20, -2.0]];
     let config = Hybr::new().lambda(0.0).iterations(2);
     let (x, _) = known_psf::hybr_with(&image, &array![[1.0]], &config).unwrap();
     assert_eq!(x, image);
@@ -335,7 +335,7 @@ fn nonnegative_haar_shrinkage_solves_the_joint_constraint() {
 
 #[test]
 fn bright_samples_do_not_erase_neighboring_haar_details() {
-    let image = array![[1.0, 0.0], [1e25, 1e25]];
+    let image = array![[1.0_f32, 0.0], [1e25, 1e25]];
     let cfg = Fista::new()
         .basis(SparseBasis::Haar)
         .lambda(0.1)
