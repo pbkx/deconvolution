@@ -7,7 +7,7 @@ use crate::legacy::stopping::{StopCriteria, check_stop};
 use crate::legacy::validate::finite_real_2d;
 use crate::psf::basic::{defocus, gaussian2d, motion_linear, oriented_gaussian};
 use crate::psf::constraints::apply_constraints;
-use crate::psf::support::{flip, validate};
+use crate::psf::support::{fit_to_dims, flip, validate};
 use crate::psf::{Kernel2D, PsfConstraint};
 use crate::simulate::blur::blur;
 use crate::{Error, Result, StopReason};
@@ -638,32 +638,6 @@ fn relative_update_norm(next: &Array2<f32>, prev: &Array2<f32>) -> Result<f32> {
         return Err(Error::NonFiniteInput);
     }
     Ok(update)
-}
-
-fn fit_to_dims(input: &Array2<f32>, dims: (usize, usize)) -> Result<Array2<f32>> {
-    let (target_h, target_w) = dims;
-    validate_dims(dims)?;
-
-    let (source_h, source_w) = input.dim();
-    if source_h == 0 || source_w == 0 {
-        return Err(Error::InvalidParameter);
-    }
-
-    let copy_h = source_h.min(target_h);
-    let copy_w = source_w.min(target_w);
-    let source_y = (source_h - copy_h) / 2;
-    let source_x = (source_w - copy_w) / 2;
-    let target_y = (target_h - copy_h) / 2;
-    let target_x = (target_w - copy_w) / 2;
-
-    let mut output = Array2::zeros((target_h, target_w));
-    for y in 0..copy_h {
-        for x in 0..copy_w {
-            output[[target_y + y, target_x + x]] = input[[source_y + y, source_x + x]];
-        }
-    }
-
-    Ok(output)
 }
 
 fn validate_dims(dims: (usize, usize)) -> Result<()> {

@@ -104,6 +104,16 @@ Use `ChannelMode::Independent` for per-channel color restoration,
 
 ### PSF and OTF API
 
+The PSF origin is at zero-based index `len / 2` on each axis. For example, a
+`6 × 7` PSF places zero displacement at `(3, 3)`. Padding and cropping preserve
+that point. Choose odd sizes when you need equal support on both sides.
+
+Periodic blur preserves the supplied gain. To keep the image mean unchanged,
+use `Kernel2D::normalized()` or `Kernel3D::normalized()` for a spatial PSF and
+`Transfer2D::with_unit_dc()` or `Transfer3D::with_unit_dc()` for an OTF.
+The transfer methods `normalize()` and `normalized()` divide by the sum of all
+frequency samples.
+
 Basic PSF generators:
 
 - `delta2d`, `delta3d`
@@ -342,11 +352,14 @@ Deterministic: Same input and seed produce the same simulated output.
 
 Fixtures: Synthetic images and volumes for tests, examples, and benchmarks.
 
-Blur and degradation:
+Spatial blur defaults to periodic boundaries. Use `blur_with` or
+`blur_3d_with` to choose a different `Boundary`.
 
 - `simulate::blur::blur`
+- `simulate::blur::blur_with`
 - `simulate::blur::blur_otf`
 - `simulate::blur::blur_3d`
+- `simulate::blur::blur_3d_with`
 - `simulate::blur::blur_otf_3d`
 - `simulate::blur::degrade`
 

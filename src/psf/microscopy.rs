@@ -1,12 +1,14 @@
 //! Microscopy PSF models for 3D deconvolution.
 //!
 //! Use parameter builders such as [`BornWolfParams`] and [`GibsonLanniParams`]
-//! to generate normalized `(depth, height, width)` PSFs.
+//! to generate normalized `(depth, height, width)` PSFs. Each axis measures
+//! displacement from the [PSF origin](crate::psf), including even lengths.
 
 use std::f32::consts::PI;
 
 use ndarray::{Array2, Array3};
 
+use super::{basic, offset, validate_dims_2d, validate_dims_3d};
 use crate::{Error, Kernel2D, Kernel3D, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -387,11 +389,10 @@ pub fn born_wolf(params: &BornWolfParams) -> Result<Kernel3D> {
         params.refractive_index,
     )?;
     let radial = radial_map((height, width), lateral_step)?;
-    let center_z = center_coordinate(depth)?;
 
     let mut psf = Array3::zeros((depth, height, width));
     for z in 0..depth {
-        let z_um = (z as f32 - center_z) * params.axial_step_um;
+        let z_um = (offset(z, depth) * f64::from(params.axial_step_um)) as f32;
         let axial = gaussian(z_um, 0.0, axial_scale)?;
         for y in 0..height {
             for x in 0..width {
@@ -433,7 +434,6 @@ pub fn gibson_lanni(params: &GibsonLanniParams) -> Result<Kernel3D> {
         params.specimen_index,
     )?;
     let radial = radial_map((height, width), lateral_step)?;
-    let center_z = center_coordinate(depth)?;
     let thickness_ratio = normalized_thickness_mismatch(
         params.coverslip_thickness_um,
         params.design_coverslip_thickness_um,
@@ -443,7 +443,7 @@ pub fn gibson_lanni(params: &GibsonLanniParams) -> Result<Kernel3D> {
 
     let mut psf = Array3::zeros((depth, height, width));
     for z in 0..depth {
-        let z_um = (z as f32 - center_z) * params.axial_step_um;
+        let z_um = (offset(z, depth) * f64::from(params.axial_step_um)) as f32;
         for y in 0..height {
             for x in 0..width {
                 let r_um = radial[[y, x]];
@@ -496,7 +496,6 @@ pub fn variable_ri_gibson_lanni(params: &VariableRiGibsonLanniParams) -> Result<
             .max(params.refractive_index_end),
     )?;
     let radial = radial_map((height, width), lateral_step)?;
-    let center_z = center_coordinate(depth)?;
     let thickness_ratio = normalized_thickness_mismatch(
         params.coverslip_thickness_um,
         params.design_coverslip_thickness_um,
@@ -505,7 +504,7 @@ pub fn variable_ri_gibson_lanni(params: &VariableRiGibsonLanniParams) -> Result<
 
     let mut psf = Array3::zeros((depth, height, width));
     for z in 0..depth {
-        let z_um = (z as f32 - center_z) * params.axial_step_um;
+        let z_um = (offset(z, depth) * f64::from(params.axial_step_um)) as f32;
         let t = (z as f32 / depth_den).clamp(0.0, 1.0);
         let local_index = params.refractive_index_start
             + (params.refractive_index_end - params.refractive_index_start)
@@ -562,12 +561,11 @@ pub fn richards_wolf(params: &RichardsWolfParams) -> Result<Kernel3D> {
         params.specimen_index,
     )?;
     let radial = radial_map((height, width), lateral_step)?;
-    let center_z = center_coordinate(depth)?;
     let alpha = (params.numerical_aperture / params.immersion_index).clamp(0.0, 0.999_999);
 
     let mut psf = Array3::zeros((depth, height, width));
     for z in 0..depth {
-        let z_um = (z as f32 - center_z) * params.axial_step_um;
+        let z_um = (offset(z, depth) * f64::from(params.axial_step_um)) as f32;
         let axial = gaussian(z_um, 0.0, axial_scale)?;
         for y in 0..height {
             for x in 0..width {
@@ -610,28 +608,13 @@ pub fn lorentz2d(dims: (usize, usize), gamma: f32) -> Result<Kernel2D> {
     validate_positive(gamma)?;
 
     let (height, width) = dims;
-    let cy = center_coordinate(height)?;
-    let cx = center_coordinate(width)?;
-    let gamma2 = gamma * gamma;
-    if !gamma2.is_finite() || gamma2 <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-
-    let mut psf = Array2::zeros((height, width));
-    for y in 0..height {
-        let dy = y as f32 - cy;
-        for x in 0..width {
-            let dx = x as f32 - cx;
-            let radius2 = dx * dx + dy * dy;
-            let value = 1.0 / (1.0 + radius2 / gamma2);
-            if !value.is_finite() || value < 0.0 {
-                return Err(Error::NonFiniteInput);
-            }
-            psf[[y, x]] = value;
-        }
-    }
-
-    to_normalized_kernel2d(psf)
+    let gamma2 = f64::from(gamma).powi(2);
+    let profile = Array2::from_shape_fn(dims, |(y, x)| {
+        let dx = offset(x, width);
+        let dy = offset(y, height);
+        1.0 / (1.0 + (dx * dx + dy * dy) / gamma2)
+    });
+    Kernel2D::new(basic::unit_profile(profile)?)
 }
 
 /// Generate a normalized rotated astigmatic Gaussian PSF.
@@ -649,42 +632,7 @@ pub fn astigmatic(
     sigma_minor: f32,
     angle_deg: f32,
 ) -> Result<Kernel2D> {
-    validate_dims_2d(dims)?;
-    validate_positive(sigma_major)?;
-    validate_positive(sigma_minor)?;
-    if !angle_deg.is_finite() {
-        return Err(Error::InvalidParameter);
-    }
-
-    let (height, width) = dims;
-    let cy = center_coordinate(height)?;
-    let cx = center_coordinate(width)?;
-    let theta = angle_deg.to_radians();
-    let cos_t = theta.cos();
-    let sin_t = theta.sin();
-    let major2 = sigma_major * sigma_major;
-    let minor2 = sigma_minor * sigma_minor;
-    if !major2.is_finite() || !minor2.is_finite() || major2 <= 0.0 || minor2 <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-
-    let mut psf = Array2::zeros((height, width));
-    for y in 0..height {
-        let dy = y as f32 - cy;
-        for x in 0..width {
-            let dx = x as f32 - cx;
-            let xr = cos_t * dx + sin_t * dy;
-            let yr = -sin_t * dx + cos_t * dy;
-            let exponent = -0.5 * (xr * xr / major2 + yr * yr / minor2);
-            let value = exponent.exp();
-            if !value.is_finite() || value < 0.0 {
-                return Err(Error::NonFiniteInput);
-            }
-            psf[[y, x]] = value;
-        }
-    }
-
-    to_normalized_kernel2d(psf)
+    basic::oriented_gaussian(dims, sigma_major, sigma_minor, angle_deg)
 }
 
 /// Generate a normalized double-helix 2D PSF.
@@ -711,38 +659,37 @@ pub fn double_helix(
     }
 
     let (height, width) = dims;
-    let cy = center_coordinate(height)?;
-    let cx = center_coordinate(width)?;
-    let theta = angle_deg.to_radians();
-    let half_sep = 0.5 * lobe_separation;
-    let lobe_dx = half_sep * theta.cos();
-    let lobe_dy = half_sep * theta.sin();
-    let sigma2 = sigma * sigma;
-    if !sigma2.is_finite() || sigma2 <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
+    let (dir_x, dir_y) = basic::direction(angle_deg);
+    let half_sep = 0.5 * f64::from(lobe_separation);
+    let lobe_dx = half_sep * dir_x;
+    let lobe_dy = half_sep * dir_y;
+    let sigma2 = f64::from(sigma).powi(2);
 
-    let mut psf = Array2::zeros((height, width));
-    for y in 0..height {
-        let dy = y as f32 - cy;
-        for x in 0..width {
-            let dx = x as f32 - cx;
-            let r1x = dx - lobe_dx;
-            let r1y = dy - lobe_dy;
-            let r2x = dx + lobe_dx;
-            let r2y = dy + lobe_dy;
-
-            let v1 = (-0.5 * (r1x * r1x + r1y * r1y) / sigma2).exp();
-            let v2 = (-0.5 * (r2x * r2x + r2y * r2y) / sigma2).exp();
-            let value = v1 + v2;
-            if !value.is_finite() || value < 0.0 {
-                return Err(Error::NonFiniteInput);
-            }
-            psf[[y, x]] = value;
-        }
-    }
-
-    to_normalized_kernel2d(psf)
+    // Measure both lobes relative to the closest sampled point. Factoring
+    // the squared-distance differences keeps a large displacement on one
+    // axis from erasing the Gaussian profile on the other.
+    let nearest = |length, center: f64| {
+        center
+            .round()
+            .clamp(offset(0, length), offset(length - 1, length))
+    };
+    let x1 = nearest(width, lobe_dx);
+    let y1 = nearest(height, lobe_dy);
+    let x2 = nearest(width, -lobe_dx);
+    let y2 = nearest(height, -lobe_dy);
+    let difference =
+        |x: f64, reference: f64, center: f64| (x - reference) * (x + reference - 2.0 * center);
+    // The nearest points need not be mirror images on even supports.
+    let radius_difference = (x1 - x2) * (x1 + x2) + (y1 - y2) * (y1 + y2);
+    let bias = radius_difference - 2.0 * ((x1 + x2) * lobe_dx + (y1 + y2) * lobe_dy);
+    let profile = Array2::from_shape_fn(dims, |(y, x)| {
+        let dx = offset(x, width);
+        let dy = offset(y, height);
+        let first = difference(dx, x1, lobe_dx) + difference(dy, y1, lobe_dy) + bias.max(0.0);
+        let second = difference(dx, x2, -lobe_dx) + difference(dy, y2, -lobe_dy) + (-bias).max(0.0);
+        (-0.5 * first / sigma2).exp() + (-0.5 * second / sigma2).exp()
+    });
+    Kernel2D::new(basic::unit_profile(profile)?)
 }
 
 fn validate_born_wolf_params(params: &BornWolfParams) -> Result<()> {
@@ -826,20 +773,6 @@ fn validate_richards_wolf_params(params: &RichardsWolfParams) -> Result<()> {
     Ok(())
 }
 
-fn validate_dims_3d(dims: (usize, usize, usize)) -> Result<()> {
-    if dims.0 == 0 || dims.1 == 0 || dims.2 == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn validate_dims_2d(dims: (usize, usize)) -> Result<()> {
-    if dims.0 == 0 || dims.1 == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
 fn validate_positive(value: f32) -> Result<()> {
     if !value.is_finite() || value <= 0.0 {
         return Err(Error::InvalidParameter);
@@ -853,13 +786,7 @@ fn normalized_thickness_mismatch(actual: f32, design: f32) -> Result<f32> {
     Ok((actual - design).abs() / design.max(1.0))
 }
 
-fn center_coordinate(length: usize) -> Result<f32> {
-    if length == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok((length as f32 - 1.0) * 0.5)
-}
-
+/// Calculate physical distances from the discrete origin of the lateral plane.
 fn radial_map(dims: (usize, usize), lateral_step_um: f32) -> Result<Array2<f32>> {
     validate_positive(lateral_step_um)?;
     let (height, width) = dims;
@@ -867,14 +794,13 @@ fn radial_map(dims: (usize, usize), lateral_step_um: f32) -> Result<Array2<f32>>
         return Err(Error::InvalidParameter);
     }
 
-    let cy = center_coordinate(height)?;
-    let cx = center_coordinate(width)?;
+    let lateral_step_um = f64::from(lateral_step_um);
     let mut radial = Array2::zeros((height, width));
     for y in 0..height {
-        let dy = (y as f32 - cy) * lateral_step_um;
+        let dy = offset(y, height) * lateral_step_um;
         for x in 0..width {
-            let dx = (x as f32 - cx) * lateral_step_um;
-            let value = (dx * dx + dy * dy).sqrt();
+            let dx = offset(x, width) * lateral_step_um;
+            let value = (dx * dx + dy * dy).sqrt() as f32;
             if !value.is_finite() {
                 return Err(Error::NonFiniteInput);
             }
@@ -952,27 +878,10 @@ fn airy_like(
     Ok(value)
 }
 
-fn to_normalized_kernel2d(psf: Array2<f32>) -> Result<Kernel2D> {
-    if psf.iter().any(|value| !value.is_finite() || *value < 0.0) {
-        return Err(Error::NonFiniteInput);
-    }
-    let sum = psf.sum();
-    if !sum.is_finite() || sum <= f32::EPSILON {
-        return Err(Error::InvalidPsf);
-    }
-
-    let mut kernel = Kernel2D::new(psf)?;
-    kernel.normalize()?;
-    Ok(kernel)
-}
-
+/// Normalize nonnegative samples from the volumetric microscopy models.
 fn to_normalized_kernel(psf: Array3<f32>) -> Result<Kernel3D> {
     if psf.iter().any(|value| !value.is_finite() || *value < 0.0) {
         return Err(Error::NonFiniteInput);
-    }
-    let sum = psf.sum();
-    if !sum.is_finite() || sum <= f32::EPSILON {
-        return Err(Error::InvalidPsf);
     }
 
     let mut kernel = Kernel3D::new(psf)?;

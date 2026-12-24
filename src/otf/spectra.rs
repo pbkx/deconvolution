@@ -3,11 +3,13 @@
 //! Use these helpers when a frequency-domain model is known directly instead
 //! of being converted from a spatial PSF.
 
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 use ndarray::Array2;
 use num_complex::Complex32;
 
+use crate::core::grid::volume;
+use crate::core::validate::{nonnegative, positive};
 use crate::{Error, Result};
 
 use super::Transfer2D;
@@ -25,7 +27,7 @@ use super::Transfer2D;
 /// non-finite.
 pub fn koehler_otf(dims: (usize, usize), cutoff_frequency: f32) -> Result<Transfer2D> {
     validate_dims_2d(dims)?;
-    validate_cutoff(cutoff_frequency)?;
+    positive(cutoff_frequency)?;
 
     let (height, width) = dims;
     let mut spectrum = Array2::zeros((height, width));
@@ -36,17 +38,19 @@ pub fn koehler_otf(dims: (usize, usize), cutoff_frequency: f32) -> Result<Transf
             let fx = normalized_frequency(x, width)?;
             let rho = (fx * fx + fy * fy).sqrt();
             let value = incoherent_circular_otf(rho, cutoff_frequency)?;
-            spectrum[[y, x]] = Complex32::new(value, 0.0);
+            spectrum[[y, x]] = Complex32::new(value as f32, 0.0);
         }
     }
 
     Transfer2D::new(spectrum)
 }
 
-/// Generate a circular incoherent OTF with defocus attenuation.
+/// Generate a circular incoherent OTF with empirical defocus attenuation.
 ///
 /// `dims` is `(height, width)`. `defocus_strength` must be non-negative; larger
-/// values add a stronger cosine phase term and radial attenuation.
+/// values add a stronger cosine phase term and radial attenuation. This is a
+/// phenomenological model. For a spatial PSF with axial variation, see
+/// [`crate::psf::microscopy::born_wolf`].
 ///
 /// # Errors
 ///
@@ -59,8 +63,9 @@ pub fn defocus_otf(
     defocus_strength: f32,
 ) -> Result<Transfer2D> {
     validate_dims_2d(dims)?;
-    validate_cutoff(cutoff_frequency)?;
-    validate_nonnegative(defocus_strength)?;
+    positive(cutoff_frequency)?;
+    nonnegative(defocus_strength)?;
+    let defocus_strength = f64::from(defocus_strength);
 
     let (height, width) = dims;
     let mut spectrum = Array2::zeros((height, width));
@@ -77,35 +82,22 @@ pub fn defocus_otf(
             if !value.is_finite() {
                 return Err(Error::NonFiniteInput);
             }
-            spectrum[[y, x]] = Complex32::new(value, 0.0);
+            spectrum[[y, x]] = Complex32::new(value as f32, 0.0);
         }
     }
 
     Transfer2D::new(spectrum)
 }
 
+/// Validate the transfer grid before allocating spectral samples.
 fn validate_dims_2d(dims: (usize, usize)) -> Result<()> {
-    if dims.0 == 0 || dims.1 == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
+    volume([1, dims.0, dims.1])
+        .map(|_| ())
+        .map_err(|_| Error::InvalidParameter)
 }
 
-fn validate_cutoff(value: f32) -> Result<()> {
-    if !value.is_finite() || value <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn validate_nonnegative(value: f32) -> Result<()> {
-    if !value.is_finite() || value < 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn normalized_frequency(index: usize, size: usize) -> Result<f32> {
+/// Measure a signed FFT bin in multiples of the Nyquist frequency.
+fn normalized_frequency(index: usize, size: usize) -> Result<f64> {
     if size == 0 {
         return Err(Error::InvalidParameter);
     }
@@ -119,26 +111,25 @@ fn normalized_frequency(index: usize, size: usize) -> Result<f32> {
         index_isize - size_isize
     };
 
-    let denom = (size as f32 * 0.5).max(1.0);
-    let value = signed as f32 / denom;
+    let denom = (size as f64 * 0.5).max(1.0);
+    let value = signed as f64 / denom;
     if !value.is_finite() {
         return Err(Error::NonFiniteInput);
     }
     Ok(value)
 }
 
-fn incoherent_circular_otf(rho: f32, cutoff_frequency: f32) -> Result<f32> {
+/// Compute the fractional overlap of two identical circular pupils.
+fn incoherent_circular_otf(rho: f64, cutoff_frequency: f32) -> Result<f64> {
     if !rho.is_finite() || rho < 0.0 {
         return Err(Error::InvalidParameter);
     }
-    validate_cutoff(cutoff_frequency)?;
-
-    let nu = rho / cutoff_frequency;
+    let nu = rho / f64::from(cutoff_frequency);
     if nu >= 1.0 {
         return Ok(0.0);
     }
 
-    let one_minus = (1.0 - nu * nu).max(0.0);
+    let one_minus = (1.0 - nu) * (1.0 + nu);
     let value = (2.0 / PI) * (nu.acos() - nu * one_minus.sqrt());
     if !value.is_finite() {
         return Err(Error::NonFiniteInput);

@@ -1,5 +1,8 @@
 //! Synthetic scenes and error measures.
 
+use deconvolution::Boundary;
+use deconvolution::psf::Kernel2D;
+use deconvolution::simulate::blur::blur_with;
 use image::{DynamicImage, ImageBuffer, Luma};
 use ndarray::{Array2, ArrayView2};
 
@@ -106,6 +109,22 @@ pub fn is_nonincreasing(history: &[f32]) -> bool {
     history
         .windows(2)
         .all(|pair| pair[1] <= pair[0] + 1e-5 * pair[0].abs())
+}
+
+/// Blur a scene and cut out the middle, so light from outside the frame remains.
+pub fn photograph(
+    scene: &Array2<f32>,
+    psf: &Kernel2D,
+    margin: usize,
+) -> (Array2<f32>, Array2<f32>) {
+    let (height, width) = scene.dim();
+    let cut = |input: &Array2<f32>| {
+        Array2::from_shape_fn((height - 2 * margin, width - 2 * margin), |(y, x)| {
+            input[[y + margin, x + margin]]
+        })
+    };
+    let blurred = blur_with(scene, psf, Boundary::Reflect).unwrap();
+    (cut(scene), cut(&blurred))
 }
 
 /// Mean squared error in the outer six pixels.

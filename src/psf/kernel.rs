@@ -1,6 +1,10 @@
-use ndarray::{Array2, Array3};
+//! Validated spatial samples and borrowed representations of blur operators.
 
+use ndarray::{Array, Array2, Array3, Dimension};
+
+use crate::core::ops::compensated_sum;
 use crate::otf::{Transfer2D, Transfer3D};
+use crate::solvers::setup::normalize;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -9,6 +13,7 @@ use crate::{Error, Result};
 /// Constructors copy data into standard layout and reject empty or non-finite
 /// arrays. Use [`Kernel2D::normalized`] when the PSF should sum to `1`.
 pub struct Kernel2D {
+    /// Contiguous row-major samples in `(height, width)` order.
     data: Array2<f32>,
 }
 
@@ -22,7 +27,7 @@ impl Kernel2D {
     /// Returns [`Error::InvalidPsf`] for empty arrays and
     /// [`Error::NonFiniteInput`] for `NaN` or infinite samples.
     pub fn new(data: Array2<f32>) -> Result<Self> {
-        validate_real_2d(&data)?;
+        validate_real(&data)?;
         Ok(Self {
             data: data.as_standard_layout().to_owned(),
         })
@@ -43,9 +48,10 @@ impl Kernel2D {
         self.data.dim()
     }
 
-    /// Sum all kernel samples.
+    /// Sum in double precision and round the result to `f32`.
+    /// A sum that overflows `f32` can still be normalized.
     pub fn sum(&self) -> f32 {
-        self.data.sum()
+        compensated_sum(self.data.iter().copied().map(f64::from)) as f32
     }
 
     /// Return whether every sample is finite.
@@ -53,22 +59,25 @@ impl Kernel2D {
         self.data.iter().all(|value| value.is_finite())
     }
 
-    /// Normalize the kernel in place so its sum is `1`.
+    /// Normalize the kernel in place to a sum within `1e-6` of `1`.
+    ///
+    /// If the sum is already within tolerance and another division would
+    /// leave it unchanged or worsen the error, the samples are kept.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidPsf`] when the kernel sum is non-finite or too
-    /// close to zero.
+    /// Returns [`Error::InvalidPsf`] when the samples cancel to a sum near zero
+    /// relative to their magnitude, or rounding would lose unit gain.
     pub fn normalize(&mut self) -> Result<()> {
-        normalize_real_2d(&mut self.data, Error::InvalidPsf)
+        normalize_array(&mut self.data)
     }
 
-    /// Return a normalized copy of this kernel.
+    /// Return a copy using the same unit-gain tolerance as [`Self::normalize`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidPsf`] when the kernel sum is non-finite or too
-    /// close to zero.
+    /// Returns [`Error::InvalidPsf`] when the samples cancel to a sum near zero
+    /// relative to their magnitude, or rounding would lose unit gain.
     pub fn normalized(&self) -> Result<Self> {
         let mut kernel = self.clone();
         kernel.normalize()?;
@@ -82,6 +91,7 @@ impl Kernel2D {
 /// Constructors copy data into standard layout and reject empty or non-finite
 /// arrays. Use [`Kernel3D::normalized`] when the PSF should sum to `1`.
 pub struct Kernel3D {
+    /// Contiguous row-major samples in `(depth, height, width)` order.
     data: Array3<f32>,
 }
 
@@ -95,7 +105,7 @@ impl Kernel3D {
     /// Returns [`Error::InvalidPsf`] for empty arrays and
     /// [`Error::NonFiniteInput`] for `NaN` or infinite samples.
     pub fn new(data: Array3<f32>) -> Result<Self> {
-        validate_real_3d(&data)?;
+        validate_real(&data)?;
         Ok(Self {
             data: data.as_standard_layout().to_owned(),
         })
@@ -116,9 +126,10 @@ impl Kernel3D {
         self.data.dim()
     }
 
-    /// Sum all kernel samples.
+    /// Sum in double precision and round the result to `f32`.
+    /// A sum that overflows `f32` can still be normalized.
     pub fn sum(&self) -> f32 {
-        self.data.sum()
+        compensated_sum(self.data.iter().copied().map(f64::from)) as f32
     }
 
     /// Return whether every sample is finite.
@@ -126,22 +137,25 @@ impl Kernel3D {
         self.data.iter().all(|value| value.is_finite())
     }
 
-    /// Normalize the kernel in place so its sum is `1`.
+    /// Normalize the kernel in place to a sum within `1e-6` of `1`.
+    ///
+    /// If the sum is already within tolerance and another division would
+    /// leave it unchanged or worsen the error, the samples are kept.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidPsf`] when the kernel sum is non-finite or too
-    /// close to zero.
+    /// Returns [`Error::InvalidPsf`] when the samples cancel to a sum near zero
+    /// relative to their magnitude, or rounding would lose unit gain.
     pub fn normalize(&mut self) -> Result<()> {
-        normalize_real_3d(&mut self.data, Error::InvalidPsf)
+        normalize_array(&mut self.data)
     }
 
-    /// Return a normalized copy of this kernel.
+    /// Return a copy using the same unit-gain tolerance as [`Self::normalize`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidPsf`] when the kernel sum is non-finite or too
-    /// close to zero.
+    /// Returns [`Error::InvalidPsf`] when the samples cancel to a sum near zero
+    /// relative to their magnitude, or rounding would lose unit gain.
     pub fn normalized(&self) -> Result<Self> {
         let mut kernel = self.clone();
         kernel.normalize()?;
@@ -187,7 +201,8 @@ impl Blur3D<'_> {
     }
 }
 
-fn validate_real_2d(data: &Array2<f32>) -> Result<()> {
+/// Allow finite spatial filters of any gain, including zero-sum filters.
+fn validate_real<D: Dimension>(data: &Array<f32, D>) -> Result<()> {
     if data.is_empty() {
         return Err(Error::InvalidPsf);
     }
@@ -197,34 +212,7 @@ fn validate_real_2d(data: &Array2<f32>) -> Result<()> {
     Ok(())
 }
 
-fn validate_real_3d(data: &Array3<f32>) -> Result<()> {
-    if data.is_empty() {
-        return Err(Error::InvalidPsf);
-    }
-    if data.iter().any(|value| !value.is_finite()) {
-        return Err(Error::NonFiniteInput);
-    }
-    Ok(())
-}
-
-fn normalize_real_2d(data: &mut Array2<f32>, error: Error) -> Result<()> {
-    let sum = data.iter().copied().fold(0.0_f32, |acc, value| acc + value);
-    if !sum.is_finite() || sum.abs() <= f32::EPSILON {
-        return Err(error);
-    }
-    for value in data.iter_mut() {
-        *value /= sum;
-    }
-    Ok(())
-}
-
-fn normalize_real_3d(data: &mut Array3<f32>, error: Error) -> Result<()> {
-    let sum = data.iter().copied().fold(0.0_f32, |acc, value| acc + value);
-    if !sum.is_finite() || sum.abs() <= f32::EPSILON {
-        return Err(error);
-    }
-    for value in data.iter_mut() {
-        *value /= sum;
-    }
-    Ok(())
+/// Kernel constructors always store samples in contiguous row-major order.
+fn normalize_array<D: Dimension>(data: &mut Array<f32, D>) -> Result<()> {
+    normalize(data.as_slice_mut().ok_or(Error::InvalidPsf)?)
 }

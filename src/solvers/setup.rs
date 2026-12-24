@@ -5,7 +5,7 @@ use ndarray::{Array, Dimension};
 use crate::core::channels::Channel;
 use crate::core::conv::Convolution;
 use crate::core::grid::{Dims, dims3};
-use crate::core::ops::{compensated_sum, peak, sum};
+use crate::core::ops::{Accumulator, peak, sum};
 use crate::core::spectral_model::ObservedSpectrum;
 use crate::core::validate::{finite, nonnegative};
 use crate::{Boundary, Error, Result};
@@ -236,22 +236,49 @@ impl UnitPsf {
 /// units are accepted and kernels that cancel to nothing are rejected.
 /// Signed taps must retain unit gain after rounding to the stored precision.
 pub(crate) fn normalize(values: &mut [f32]) -> Result<()> {
+    let divisor = normalization_divisor(values)?;
+    if divisor != 1.0 {
+        for value in values {
+            *value = (f64::from(*value) / divisor) as f32;
+        }
+    }
+    Ok(())
+}
+
+/// Return the divisor only if the stored taps can represent unit gain.
+/// Validation uses the same checks without copying or modifying the kernel.
+pub(crate) fn normalization_divisor(values: &[f32]) -> Result<f64> {
+    const TOLERANCE: f64 = 1e-6;
     finite(values)?;
     let total = sum(values);
     let magnitude: f64 = values.iter().map(|value| f64::from(value.abs())).sum();
-    if magnitude == 0.0 || total.abs() <= 1e-6 * magnitude {
+    if total.abs() <= TOLERANCE * magnitude {
         return Err(Error::InvalidPsf);
     }
-    let scaled = |value: f32| (f64::from(value) / total) as f32;
-    // Validate the rounded sum before changing any caller-owned samples.
-    let gain = compensated_sum(values.iter().map(|&v| f64::from(scaled(v))));
-    if !gain.is_finite() || (gain - 1.0).abs() > 1e-6 {
+    let current_error = (total - 1.0).abs();
+    if current_error == 0.0 {
+        return Ok(total);
+    }
+
+    // Validate the stored taps as well as the input. A second division can
+    // amplify rounding in signed kernels that already have unit gain.
+    let mut gain = Accumulator::default();
+    let mut scaled_magnitude = 0.0;
+    for &value in values {
+        let rounded = f64::from((f64::from(value) / total) as f32);
+        gain.add(rounded);
+        scaled_magnitude += rounded.abs();
+    }
+    let gain = gain.total();
+    let error = (gain - 1.0).abs();
+    let cancels = gain.abs() <= TOLERANCE * scaled_magnitude;
+    if current_error <= TOLERANCE && (cancels || error >= current_error) {
+        return Ok(1.0);
+    }
+    if !gain.is_finite() || cancels || error > TOLERANCE {
         return Err(Error::InvalidPsf);
     }
-    for value in values {
-        *value = scaled(*value);
-    }
-    Ok(())
+    Ok(total)
 }
 
 /// Observation correlated with the PSF and corrected for border exposure.

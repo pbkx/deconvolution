@@ -3,16 +3,17 @@
 //! Use [`apodize`] or [`window_edges`] before FFT-heavy workflows when hard
 //! image borders would otherwise produce ringing.
 
-use std::f32::consts::FRAC_PI_2;
+use std::f64::consts::FRAC_PI_2;
 
 use ndarray::Array2;
 
+use crate::core::ops::Accumulator;
 use crate::{Error, Result};
 
 /// Blend image borders toward their edge mean with a squared-sine window.
 ///
 /// `input` uses `(height, width)` order. `border` is measured in pixels on each
-/// edge; values larger than half the smallest dimension are clamped.
+/// edge. Values larger than half the smallest dimension are clamped.
 ///
 /// # Errors
 ///
@@ -31,23 +32,13 @@ pub fn window_edges(input: &Array2<f32>, border: usize) -> Result<Array2<f32>> {
     }
 
     let edge = border.min(max_border);
-    let edge_mean = edge_mean(input, edge)?;
-    let wy = edge_weights(height, edge)?;
-    let wx = edge_weights(width, edge)?;
-
-    let mut output = Array2::zeros((height, width));
-    for y in 0..height {
-        for x in 0..width {
-            let w = wy[y] * wx[x];
-            let value = edge_mean + w * (input[[y, x]] - edge_mean);
-            if !value.is_finite() {
-                return Err(Error::NonFiniteInput);
-            }
-            output[[y, x]] = value;
-        }
-    }
-
-    Ok(output)
+    let mean = edge_mean(input, edge);
+    let wy = edge_weights(height, edge);
+    let wx = edge_weights(width, edge);
+    Ok(Array2::from_shape_fn(input.dim(), |(y, x)| {
+        let weight = wy[y] * wx[x];
+        (weight * f64::from(input[[y, x]]) + (1.0 - weight) * mean) as f32
+    }))
 }
 
 /// Apply default edge apodization to an `(height, width)` image.
@@ -59,90 +50,42 @@ pub fn window_edges(input: &Array2<f32>, border: usize) -> Result<Array2<f32>> {
 ///
 /// Returns an error when `input` is empty or contains non-finite values.
 pub fn apodize(input: &Array2<f32>) -> Result<Array2<f32>> {
-    validate_input(input)?;
-
     let (height, width) = input.dim();
-    let min_dim = height.min(width);
-    let max_border = min_dim / 2;
-    if max_border == 0 {
-        return Ok(input.clone());
-    }
-
-    let border = (min_dim / 16).max(1).min(max_border);
-    window_edges(input, border)
+    window_edges(input, (height.min(width) / 16).max(1))
 }
 
-fn edge_weights(length: usize, border: usize) -> Result<Vec<f32>> {
-    if length == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    if border == 0 {
-        return Ok(vec![1.0; length]);
-    }
-
-    let mut weights = vec![1.0_f32; length];
-    let border_f = border as f32;
-    let last = length - 1;
-
-    for (index, weight) in weights.iter_mut().enumerate() {
-        let distance = index.min(last - index);
-        if distance >= border {
-            *weight = 1.0;
-            continue;
-        }
-
-        let phase = (distance as f32) / border_f;
-        let value = (phase * FRAC_PI_2).sin().powi(2);
-        *weight = value;
-    }
-
-    Ok(weights)
-}
-
-fn edge_mean(input: &Array2<f32>, border: usize) -> Result<f32> {
-    let (height, width) = input.dim();
-    if border == 0 || border * 2 > height || border * 2 > width {
-        return mean(input);
-    }
-
-    let mut sum = 0.0_f32;
-    let mut count = 0_usize;
-
-    for y in 0..height {
-        for x in 0..width {
-            let on_edge = y < border || y >= height - border || x < border || x >= width - border;
-            if on_edge {
-                sum += input[[y, x]];
-                count += 1;
+/// Squared-sine blend from zero at either edge to one in the interior.
+pub(super) fn edge_weights(length: usize, border: usize) -> Vec<f64> {
+    (0..length)
+        .map(|index| {
+            let distance = index.min(length - 1 - index);
+            if distance >= border {
+                1.0
+            } else if distance == border - distance {
+                // Equal and opposite samples must cancel exactly halfway in.
+                0.5
+            } else {
+                (FRAC_PI_2 * distance as f64 / border as f64).sin().powi(2)
             }
+        })
+        .collect()
+}
+
+/// Average the nonempty border, counting corners only once.
+fn edge_mean(input: &Array2<f32>, border: usize) -> f64 {
+    let (height, width) = input.dim();
+    let mut sum = Accumulator::default();
+    let mut count = 0_usize;
+    for ((y, x), &value) in input.indexed_iter() {
+        if y < border || y >= height - border || x < border || x >= width - border {
+            sum.add(f64::from(value));
+            count += 1;
         }
     }
-
-    if count == 0 {
-        return mean(input);
-    }
-
-    let denom = count as f32;
-    let value = sum / denom;
-    if !value.is_finite() {
-        return Err(Error::NonFiniteInput);
-    }
-    Ok(value)
+    sum.total() / count as f64
 }
 
-fn mean(input: &Array2<f32>) -> Result<f32> {
-    if input.is_empty() {
-        return Err(Error::EmptyImage);
-    }
-    let sum: f32 = input.iter().copied().sum();
-    let denom = input.len() as f32;
-    let value = sum / denom;
-    if !value.is_finite() {
-        return Err(Error::NonFiniteInput);
-    }
-    Ok(value)
-}
-
+/// Check even an image for which the requested window leaves all pixels intact.
 fn validate_input(input: &Array2<f32>) -> Result<()> {
     if input.is_empty() {
         return Err(Error::EmptyImage);

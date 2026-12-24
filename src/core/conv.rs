@@ -82,6 +82,8 @@ enum Backend {
     Direct {
         /// Kernel samples reversed along every axis.
         reversed: Vec<f32>,
+        /// Nonzero taps and their offsets in the extended frame for sparse PSFs.
+        sparse: Option<Vec<(usize, f64)>>,
     },
     /// Multiply spectra on a padded or circular grid.
     Fft {
@@ -179,6 +181,7 @@ impl Convolution {
         } else {
             Backend::Direct {
                 reversed: Vec::new(),
+                sparse: None,
             }
         };
         let mut operator = Self {
@@ -213,10 +216,12 @@ impl Convolution {
 
     /// Prepare a validated kernel in the chosen backend's storage order.
     fn load_kernel(&mut self, kernel: &[f32]) {
+        let extended = self.extended();
         match &mut self.backend {
-            Backend::Direct { reversed } => {
+            Backend::Direct { reversed, sparse } => {
                 reversed.clear();
                 reversed.extend(kernel.iter().rev().copied());
+                *sparse = sparse_taps(reversed, self.kernel, extended);
             }
             Backend::Fft {
                 plan,
@@ -344,21 +349,42 @@ impl Convolution {
 
     /// Blur `input`.
     pub(crate) fn apply(&self, input: &[f32]) -> Vec<f32> {
+        self.apply_with(input, |value| value as f32)
+    }
+
+    /// Keep the full convolution result for normalization and blending.
+    pub(crate) fn apply_f64(&self, input: &[f32]) -> Vec<f64> {
+        self.apply_with(input, |value| value)
+    }
+
+    /// Convert only after summing all taps, just as in the transpose.
+    fn apply_with<T: Default + Clone + Send>(
+        &self,
+        input: &[f32],
+        cast: impl Fn(f64) -> T + Sync + Send,
+    ) -> Vec<T> {
         debug_assert_eq!(input.len(), self.input_len());
         if let Some(local) = self.local_fallback(input, None) {
-            return local.apply(input);
+            return local.apply_with(input, cast);
         }
         let workspace = &mut self.workspace.borrow_mut().fft;
-        let mut output = vec![0.0; self.output_len()];
+        let mut output = vec![T::default(); self.output_len()];
         match &self.backend {
-            Backend::Direct { reversed } => {
+            Backend::Direct { reversed, sparse } => {
                 let extended = self.extended();
                 self.extend(input, &mut workspace.real, extended);
-                self.gather(&workspace.real, extended, reversed, &mut output);
+                self.gather(
+                    &workspace.real,
+                    extended,
+                    reversed,
+                    sparse.as_deref(),
+                    &mut output,
+                    cast,
+                );
             }
             Backend::Fft { grid, .. } => {
                 self.filter_grid(input, workspace, false);
-                self.crop(&workspace.real, *grid, &mut output);
+                self.crop(&workspace.real, *grid, &mut output, cast);
             }
         }
         output
@@ -452,7 +478,7 @@ impl Convolution {
         } = &mut *work;
         let mut output = vec![T::default(); self.input_len()];
         match &self.backend {
-            Backend::Direct { reversed } => {
+            Backend::Direct { reversed, .. } => {
                 let extended = self.extended();
                 self.scatter(input, reversed, sums, extended);
                 self.fold(sums, extended, &mut output, cast);
@@ -605,7 +631,7 @@ impl Convolution {
         boundary: Option<Boundary>,
     ) -> Result<NormBounds> {
         let matches = match &self.backend {
-            Backend::Direct { reversed } => reversed.iter().rev().eq(kernel),
+            Backend::Direct { reversed, .. } => reversed.iter().rev().eq(kernel),
             Backend::Fft { samples, .. } => samples.as_ref() == kernel,
         };
         if boundary != self.boundary || !matches {
@@ -764,10 +790,10 @@ impl Convolution {
     }
 
     /// Copy the output window of a convolved grid.
-    fn crop(&self, source: &[f64], dims: Dims, output: &mut [f32]) {
+    fn crop<T>(&self, source: &[f64], dims: Dims, output: &mut [T], cast: impl Fn(f64) -> T) {
         for (line, range) in output.chunks_mut(self.output[2]).zip(self.crop_rows(dims)) {
             for (value, &sample) in line.iter_mut().zip(&source[range]) {
-                *value = sample as f32;
+                *value = cast(sample);
             }
         }
     }
@@ -784,7 +810,15 @@ impl Convolution {
     }
 
     /// Direct valid-region convolution of an extended image.
-    fn gather(&self, extended: &[f64], dims: Dims, reversed: &[f32], output: &mut [f32]) {
+    fn gather<T: Send>(
+        &self,
+        extended: &[f64],
+        dims: Dims,
+        reversed: &[f32],
+        sparse: Option<&[(usize, f64)]>,
+        output: &mut [T],
+        cast: impl Fn(f64) -> T + Sync + Send,
+    ) {
         let [_, height, width] = self.output;
         let [kd, kh, kw] = self.kernel;
         for_chunks(
@@ -794,16 +828,25 @@ impl Convolution {
             |sums, index, row| {
                 sums.fill(Accumulator::default());
                 let (z, y) = (index / height, index % height);
-                for kz in 0..kd {
-                    for ky in 0..kh {
-                        let start = ((z + kz) * dims[1] + y + ky) * dims[2];
-                        let taps = &reversed[(kz * kh + ky) * kw..][..kw];
-                        let source = &extended[start..start + width + kw - 1];
-                        add_filtered(sums, source, taps);
+                if let Some(taps) = sparse {
+                    let base = (z * dims[1] + y) * dims[2];
+                    for &(offset, tap) in taps {
+                        for (sum, &x) in sums.iter_mut().zip(&extended[base + offset..]) {
+                            sum.add(tap * x);
+                        }
+                    }
+                } else {
+                    for kz in 0..kd {
+                        for ky in 0..kh {
+                            let start = ((z + kz) * dims[1] + y + ky) * dims[2];
+                            let taps = &reversed[(kz * kh + ky) * kw..][..kw];
+                            let source = &extended[start..start + width + kw - 1];
+                            add_filtered(sums, source, taps);
+                        }
                     }
                 }
                 for (value, &sum) in row.iter_mut().zip(sums.iter()) {
-                    *value = sum.total() as f32;
+                    *value = cast(sum.total());
                 }
             },
         );
@@ -1060,6 +1103,25 @@ fn box_sums(line: &mut [f64], window: usize, stride: usize) {
             }
         }
     }
+}
+
+/// Cache the linear offsets for a heavily zero-padded kernel. Limit the
+/// index table to the size of the original tap buffer, even for a forced
+/// direct evaluation of an otherwise dense FFT kernel.
+fn sparse_taps(reversed: &[f32], kernel: Dims, extended: Dims) -> Option<Vec<(usize, f64)>> {
+    let nonzero = reversed.iter().filter(|&&v| v != 0.0).count();
+    if nonzero > size_of_val(reversed) / size_of::<(usize, f64)>() {
+        return None;
+    }
+    let mut taps = Vec::with_capacity(nonzero);
+    for (index, &tap) in reversed.iter().enumerate() {
+        if tap != 0.0 {
+            let [z, y, x] = unravel(index, kernel);
+            let offset = (z * extended[1] + y) * extended[2] + x;
+            taps.push((offset, f64::from(tap)));
+        }
+    }
+    Some(taps)
 }
 
 /// Accumulate a valid-mode 1D correlation without rounding between taps.
@@ -1413,6 +1475,21 @@ mod tests {
         y[0] = 2.0_f32.powi(-71);
         // Sixty-four equal terms of 2^-151 fold into the top left corner.
         assert_eq!(op.adjoint(&y)[0], f32::from_bits(16));
+    }
+
+    #[test]
+    fn replacing_sparse_taps_refreshes_the_forward_offsets() {
+        let mut taps = [0.; 16];
+        taps[8] = 1.;
+        let mut op =
+            Convolution::new(&taps, [1, 1, 16], [1, 1, 4], Some(Boundary::Periodic)).unwrap();
+        let input = [1., 2., 3., 4.];
+        assert_eq!(op.apply(&input), input);
+        taps[8] = 0.;
+        taps[9] = 2.;
+        op.set_kernel(&taps).unwrap();
+        assert_eq!(op.apply(&input), [8., 2., 4., 6.]);
+        assert_eq!(op.adjoint(&input), [4., 6., 8., 2.]);
     }
 
     #[test]

@@ -2,9 +2,16 @@
 //!
 //! Use this module for common 2D and 3D kernels such as [`gaussian2d`],
 //! [`motion_linear`], and [`disk`].
+//!
+//! Kernels use the [PSF origin](crate::psf) at `len / 2` on each axis.
+//! Angles are measured from the `+x` axis toward the `+y` axis. Rows are numbered
+//! from the top, so positive angles turn clockwise on screen.
 
-use ndarray::{Array2, Array3};
+use ndarray::{Array, Array2, Array3, Dimension};
 
+use super::{offset, validate_dims_2d, validate_dims_3d};
+use crate::core::ops::compensated_sum;
+use crate::core::validate::positive;
 use crate::{Error, Kernel2D, Kernel3D, Result};
 
 /// Build a 2D impulse PSF with one sample at the center.
@@ -13,12 +20,10 @@ use crate::{Error, Kernel2D, Kernel3D, Result};
 ///
 /// # Errors
 ///
-/// Returns an error when either dimension is `0`.
+/// Returns an error for empty dimensions or an unrepresentable grid size.
 pub fn delta2d(dims: (usize, usize)) -> Result<Kernel2D> {
     let (height, width) = dims;
-    if height == 0 || width == 0 {
-        return Err(Error::InvalidParameter);
-    }
+    validate_dims_2d(dims)?;
 
     let mut kernel = Array2::zeros((height, width));
     kernel[[height / 2, width / 2]] = 1.0;
@@ -31,12 +36,10 @@ pub fn delta2d(dims: (usize, usize)) -> Result<Kernel2D> {
 ///
 /// # Errors
 ///
-/// Returns an error when any dimension is `0`.
+/// Returns an error for empty dimensions or an unrepresentable grid size.
 pub fn delta3d(dims: (usize, usize, usize)) -> Result<Kernel3D> {
     let (depth, height, width) = dims;
-    if depth == 0 || height == 0 || width == 0 {
-        return Err(Error::InvalidParameter);
-    }
+    validate_dims_3d(dims)?;
 
     let mut kernel = Array3::zeros((depth, height, width));
     kernel[[depth / 2, height / 2, width / 2]] = 1.0;
@@ -53,28 +56,16 @@ pub fn delta3d(dims: (usize, usize, usize)) -> Result<Kernel3D> {
 /// non-finite samples, or a kernel that cannot be normalized.
 pub fn gaussian2d(dims: (usize, usize), sigma: f32) -> Result<Kernel2D> {
     let (height, width) = dims;
-    validate_dims_2d(height, width)?;
-    validate_sigma(sigma)?;
+    validate_dims_2d(dims)?;
+    positive(sigma)?;
 
-    let cy = center_coordinate(height)?;
-    let cx = center_coordinate(width)?;
-    let sigma2 = sigma * sigma;
-
-    let mut kernel = Array2::zeros((height, width));
-    for y in 0..height {
-        let dy = (y as f32) - cy;
-        for x in 0..width {
-            let dx = (x as f32) - cx;
-            let exponent = -0.5 * (dx * dx + dy * dy) / sigma2;
-            let value = exponent.exp();
-            if !value.is_finite() {
-                return Err(Error::NonFiniteInput);
-            }
-            kernel[[y, x]] = value;
-        }
-    }
-
-    normalize_kernel2d(kernel)
+    let sigma2 = f64::from(sigma).powi(2);
+    let profile = Array2::from_shape_fn(dims, |(y, x)| {
+        let dx = offset(x, width);
+        let dy = offset(y, height);
+        (-0.5 * (dx * dx + dy * dy) / sigma2).exp()
+    });
+    Kernel2D::new(unit_profile(profile)?)
 }
 
 /// Build a normalized 3D Gaussian PSF.
@@ -87,37 +78,23 @@ pub fn gaussian2d(dims: (usize, usize), sigma: f32) -> Result<Kernel2D> {
 /// non-finite samples, or a kernel that cannot be normalized.
 pub fn gaussian3d(dims: (usize, usize, usize), sigma: f32) -> Result<Kernel3D> {
     let (depth, height, width) = dims;
-    validate_dims_3d(depth, height, width)?;
-    validate_sigma(sigma)?;
+    validate_dims_3d(dims)?;
+    positive(sigma)?;
 
-    let cd = center_coordinate(depth)?;
-    let cy = center_coordinate(height)?;
-    let cx = center_coordinate(width)?;
-    let sigma2 = sigma * sigma;
-
-    let mut kernel = Array3::zeros((depth, height, width));
-    for d in 0..depth {
-        let dd = (d as f32) - cd;
-        for y in 0..height {
-            let dy = (y as f32) - cy;
-            for x in 0..width {
-                let dx = (x as f32) - cx;
-                let exponent = -0.5 * (dx * dx + dy * dy + dd * dd) / sigma2;
-                let value = exponent.exp();
-                if !value.is_finite() {
-                    return Err(Error::NonFiniteInput);
-                }
-                kernel[[d, y, x]] = value;
-            }
-        }
-    }
-
-    normalize_kernel3d(kernel)
+    let sigma2 = f64::from(sigma).powi(2);
+    let profile = Array3::from_shape_fn(dims, |(z, y, x)| {
+        let dx = offset(x, width);
+        let dy = offset(y, height);
+        let dz = offset(z, depth);
+        (-0.5 * (dx * dx + dy * dy + dz * dz) / sigma2).exp()
+    });
+    Kernel3D::new(unit_profile(profile)?)
 }
 
 /// Build a normalized linear-motion PSF.
 ///
-/// `length` is in pixels and `angle_deg` is measured counterclockwise in degrees.
+/// `length` is in pixels. `angle_deg` is measured in degrees from the `+x` axis
+/// toward the `+y` axis, which is clockwise on screen.
 /// The output side length is the next odd size that can contain the line.
 ///
 /// # Errors
@@ -125,43 +102,24 @@ pub fn gaussian3d(dims: (usize, usize, usize), sigma: f32) -> Result<Kernel3D> {
 /// Returns an error for non-positive length, non-finite parameters, non-finite
 /// samples, or a kernel that cannot be normalized.
 pub fn motion_linear(length: f32, angle_deg: f32) -> Result<Kernel2D> {
-    if !length.is_finite() || length <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
+    positive(length)?;
     if !angle_deg.is_finite() {
         return Err(Error::InvalidParameter);
     }
 
     let side = odd_size_from_length(length)?;
-    let center = center_coordinate(side)?;
-    let angle_rad = angle_deg.to_radians();
-    let dir_x = angle_rad.cos();
-    let dir_y = angle_rad.sin();
-    let half = (length - 1.0).max(0.0) * 0.5;
-    let start_x = -half * dir_x;
-    let start_y = -half * dir_y;
-    let end_x = half * dir_x;
-    let end_y = half * dir_y;
-
-    let mut kernel = Array2::zeros((side, side));
-    for y in 0..side {
-        let py = (y as f32) - center;
-        for x in 0..side {
-            let px = (x as f32) - center;
-            let distance = point_segment_distance(px, py, start_x, start_y, end_x, end_y);
-            let value = (1.0 - distance).max(0.0);
-            if !value.is_finite() {
-                return Err(Error::NonFiniteInput);
-            }
-            kernel[[y, x]] = value;
-        }
-    }
-
-    if kernel.iter().all(|value| *value <= 0.0) {
-        kernel[[side / 2, side / 2]] = 1.0;
-    }
-
-    normalize_kernel2d(kernel)
+    let (dir_x, dir_y) = direction(angle_deg);
+    let half = (f64::from(length) - 1.0).max(0.0) * 0.5;
+    let profile = Array2::from_shape_fn((side, side), |(y, x)| {
+        let px = offset(x, side);
+        let py = offset(y, side);
+        // Perpendicular distance to the line, plus any distance past its ends.
+        let across = px * dir_y - py * dir_x;
+        let past = ((px * dir_x + py * dir_y).abs() - half).max(0.0);
+        let distance = (across * across + past * past).sqrt();
+        (1.0 - distance).max(0.0)
+    });
+    Kernel2D::new(unit_profile(profile)?)
 }
 
 /// Build a normalized circular disk PSF.
@@ -198,23 +156,23 @@ pub fn pillbox(radius: f32) -> Result<Kernel2D> {
 /// Returns an error for non-positive or non-finite `radius`, non-finite samples,
 /// or a kernel that cannot be normalized.
 pub fn defocus(radius: f32) -> Result<Kernel2D> {
-    validate_radius(radius)?;
+    positive(radius)?;
     let side = odd_size_from_radius(radius)?;
-    let center = center_coordinate(side)?;
     let samples = 8_usize;
-    let sample_scale = samples as f32;
+    let sample_scale = samples as f64;
+    let radius2 = f64::from(radius).powi(2);
     let mut kernel = Array2::zeros((side, side));
 
     for y in 0..side {
         for x in 0..side {
             let mut inside = 0_usize;
             for sy in 0..samples {
-                let oy = ((sy as f32) + 0.5) / sample_scale - 0.5;
-                let py = (y as f32) - center + oy;
+                let oy = ((sy as f64) + 0.5) / sample_scale - 0.5;
+                let py = offset(y, side) + oy;
                 for sx in 0..samples {
-                    let ox = ((sx as f32) + 0.5) / sample_scale - 0.5;
-                    let px = (x as f32) - center + ox;
-                    if px * px + py * py <= radius * radius {
+                    let ox = ((sx as f64) + 0.5) / sample_scale - 0.5;
+                    let px = offset(x, side) + ox;
+                    if px * px + py * py <= radius2 {
                         inside += 1;
                     }
                 }
@@ -223,6 +181,7 @@ pub fn defocus(radius: f32) -> Result<Kernel2D> {
         }
     }
 
+    // A disk smaller than a subpixel can miss all grid points.
     if kernel.iter().all(|value| *value <= 0.0) {
         kernel[[side / 2, side / 2]] = 1.0;
     }
@@ -232,28 +191,32 @@ pub fn defocus(radius: f32) -> Result<Kernel2D> {
 
 /// Build a normalized 2D box PSF.
 ///
+/// On an even axis, the mean displacement is negative half a pixel.
+///
 /// `dims` is `(height, width)`.
 ///
 /// # Errors
 ///
-/// Returns an error when either dimension is `0`.
+/// Returns an error for empty dimensions or an unrepresentable grid size.
 pub fn box2d(dims: (usize, usize)) -> Result<Kernel2D> {
     let (height, width) = dims;
-    validate_dims_2d(height, width)?;
+    validate_dims_2d(dims)?;
     let kernel = Array2::ones((height, width));
     normalize_kernel2d(kernel)
 }
 
 /// Build a normalized 3D box PSF.
 ///
+/// On an even axis, the mean displacement is negative half a voxel.
+///
 /// `dims` is `(depth, height, width)`.
 ///
 /// # Errors
 ///
-/// Returns an error when any dimension is `0`.
+/// Returns an error for empty dimensions or an unrepresentable grid size.
 pub fn box3d(dims: (usize, usize, usize)) -> Result<Kernel3D> {
     let (depth, height, width) = dims;
-    validate_dims_3d(depth, height, width)?;
+    validate_dims_3d(dims)?;
     let kernel = Array3::ones((depth, height, width));
     normalize_kernel3d(kernel)
 }
@@ -261,7 +224,7 @@ pub fn box3d(dims: (usize, usize, usize)) -> Result<Kernel3D> {
 /// Build a normalized anisotropic Gaussian PSF.
 ///
 /// `dims` is `(height, width)`, sigmas are in pixels, and `angle_deg` is the
-/// major-axis angle in degrees.
+/// major-axis angle in degrees, clockwise on screen.
 ///
 /// # Errors
 ///
@@ -274,119 +237,82 @@ pub fn oriented_gaussian(
     angle_deg: f32,
 ) -> Result<Kernel2D> {
     let (height, width) = dims;
-    validate_dims_2d(height, width)?;
-    validate_sigma(sigma_major)?;
-    validate_sigma(sigma_minor)?;
+    validate_dims_2d(dims)?;
+    positive(sigma_major)?;
+    positive(sigma_minor)?;
     if !angle_deg.is_finite() {
         return Err(Error::InvalidParameter);
     }
 
-    let cy = center_coordinate(height)?;
-    let cx = center_coordinate(width)?;
-    let theta = angle_deg.to_radians();
-    let cos_t = theta.cos();
-    let sin_t = theta.sin();
-    let major2 = sigma_major * sigma_major;
-    let minor2 = sigma_minor * sigma_minor;
-
-    let mut kernel = Array2::zeros((height, width));
-    for y in 0..height {
-        let dy = (y as f32) - cy;
-        for x in 0..width {
-            let dx = (x as f32) - cx;
-            let xr = cos_t * dx + sin_t * dy;
-            let yr = -sin_t * dx + cos_t * dy;
-            let exponent = -0.5 * (xr * xr / major2 + yr * yr / minor2);
-            let value = exponent.exp();
-            if !value.is_finite() {
-                return Err(Error::NonFiniteInput);
-            }
-            kernel[[y, x]] = value;
-        }
-    }
-
-    normalize_kernel2d(kernel)
+    let (cos_t, sin_t) = direction(angle_deg);
+    let major2 = f64::from(sigma_major).powi(2);
+    let minor2 = f64::from(sigma_minor).powi(2);
+    let profile = Array2::from_shape_fn(dims, |(y, x)| {
+        let dx = offset(x, width);
+        let dy = offset(y, height);
+        let xr = cos_t * dx + sin_t * dy;
+        let yr = -sin_t * dx + cos_t * dy;
+        (-0.5 * (xr * xr / major2 + yr * yr / minor2)).exp()
+    });
+    Kernel2D::new(unit_profile(profile)?)
 }
 
+/// Normalize a nonnegative analytic profile before rounding its samples.
+/// Measured PSFs can be signed and use the cancellation checks on `Kernel2D`
+/// and `Kernel3D` instead.
+pub(super) fn unit_profile<D: Dimension>(profile: Array<f64, D>) -> Result<Array<f32, D>> {
+    if profile.iter().any(|&v| v < 0.0 || !v.is_finite()) {
+        return Err(Error::NonFiniteInput);
+    }
+    let sum = compensated_sum(profile.iter().copied());
+    if sum == 0.0 || !sum.is_finite() {
+        return Err(Error::InvalidPsf);
+    }
+    Ok(profile.mapv(|v| (v / sum) as f32))
+}
+
+/// Normalize exact pixel counts and binary masks in two dimensions.
 fn normalize_kernel2d(kernel: Array2<f32>) -> Result<Kernel2D> {
     let mut kernel = Kernel2D::new(kernel)?;
     kernel.normalize()?;
     Ok(kernel)
 }
 
+/// Normalize a uniform volume with the shared kernel checks.
 fn normalize_kernel3d(kernel: Array3<f32>) -> Result<Kernel3D> {
     let mut kernel = Kernel3D::new(kernel)?;
     kernel.normalize()?;
     Ok(kernel)
 }
 
+/// Include each pixel whose center is inside the disk.
 fn binary_disk(radius: f32) -> Result<Array2<f32>> {
-    validate_radius(radius)?;
+    positive(radius)?;
     let side = odd_size_from_radius(radius)?;
-    let center = center_coordinate(side)?;
-    let radius2 = radius * radius;
+    let radius2 = f64::from(radius).powi(2);
 
     let mut kernel = Array2::zeros((side, side));
     for y in 0..side {
-        let dy = (y as f32) - center;
+        let dy = offset(y, side);
         for x in 0..side {
-            let dx = (x as f32) - center;
+            let dx = offset(x, side);
             if dx * dx + dy * dy <= radius2 {
                 kernel[[y, x]] = 1.0;
             }
         }
     }
 
-    if kernel.iter().all(|value| *value <= 0.0) {
-        kernel[[side / 2, side / 2]] = 1.0;
-    }
-
     Ok(kernel)
 }
 
-fn validate_dims_2d(height: usize, width: usize) -> Result<()> {
-    if height == 0 || width == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn validate_dims_3d(depth: usize, height: usize, width: usize) -> Result<()> {
-    if depth == 0 || height == 0 || width == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn validate_sigma(sigma: f32) -> Result<()> {
-    if !sigma.is_finite() || sigma <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn validate_radius(radius: f32) -> Result<()> {
-    if !radius.is_finite() || radius <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
+/// Round a positive motion length up to a centered support.
 fn odd_size_from_length(length: f32) -> Result<usize> {
-    let ceil_len = length.ceil();
-    if !ceil_len.is_finite() || ceil_len <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    let base = ceil_len as usize;
-    odd_size(base)
+    odd_size(length.ceil() as usize)
 }
 
+/// Allow a full radius on both sides of the origin.
 fn odd_size_from_radius(radius: f32) -> Result<usize> {
-    let ceil_radius = radius.ceil();
-    if !ceil_radius.is_finite() || ceil_radius <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    let r = ceil_radius as usize;
+    let r = radius.ceil() as usize;
     let diameter = r
         .checked_mul(2)
         .and_then(|value| value.checked_add(1))
@@ -394,35 +320,29 @@ fn odd_size_from_radius(radius: f32) -> Result<usize> {
     odd_size(diameter)
 }
 
+/// Round up to an odd side length and check the resulting square before allocation.
 fn odd_size(value: usize) -> Result<usize> {
     if value == 0 {
         return Err(Error::InvalidParameter);
     }
-    if value % 2 == 1 {
-        return Ok(value);
-    }
-    value.checked_add(1).ok_or(Error::InvalidParameter)
+    let side = value
+        .checked_add(1 - value % 2)
+        .ok_or(Error::InvalidParameter)?;
+    validate_dims_2d((side, side))?;
+    Ok(side)
 }
 
-fn center_coordinate(length: usize) -> Result<f32> {
-    if length == 0 {
-        return Err(Error::InvalidParameter);
+/// Unit vector along a line, with exact axes and equal diagonal components.
+/// Even tiny angular errors matter when a Gaussian is much thinner than a pixel.
+pub(super) fn direction(angle_deg: f32) -> (f64, f64) {
+    let angle = f64::from(angle_deg) % 180.0;
+    if angle.abs() == 90.0 {
+        return (0.0, angle.signum());
     }
-    Ok((length as f32 - 1.0) * 0.5)
-}
-
-fn point_segment_distance(px: f32, py: f32, sx0: f32, sy0: f32, sx1: f32, sy1: f32) -> f32 {
-    let vx = sx1 - sx0;
-    let vy = sy1 - sy0;
-    let wx = px - sx0;
-    let wy = py - sy0;
-    let vv = vx * vx + vy * vy;
-    if vv <= f32::EPSILON {
-        return ((px - sx0) * (px - sx0) + (py - sy0) * (py - sy0)).sqrt();
+    if angle.abs() == 45.0 || angle.abs() == 135.0 {
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        return (if angle.abs() == 45.0 { d } else { -d }, d.copysign(angle));
     }
-
-    let t = ((wx * vx + wy * vy) / vv).clamp(0.0, 1.0);
-    let dx = px - (sx0 + t * vx);
-    let dy = py - (sy0 + t * vy);
-    (dx * dx + dy * dy).sqrt()
+    let (sin, cos) = angle.to_radians().sin_cos();
+    (cos, sin)
 }

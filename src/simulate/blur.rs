@@ -2,36 +2,67 @@
 //!
 //! Use [`blur`] and [`blur_3d`] to apply spatial PSFs, or [`blur_otf`] and
 //! [`blur_otf_3d`] when the transfer function is already available.
+//!
+//! Spatial blur uses the [PSF origin](crate::psf) and preserves the supplied
+//! gain. A PSF with sum `2` doubles the mean of a periodic image. To preserve
+//! mean brightness, use [`Kernel2D::normalized`] or [`Transfer2D::with_unit_dc`]
+//! and their 3D counterparts.
+//!
+//! OTF blur is periodic. For a transfer without conjugate symmetry, the
+//! output is the real part of the inverse transform of the filtered spectrum.
 
-use ndarray::{Array2, Array3};
-use num_complex::Complex32;
+use ndarray::{Array, Array2, Array3, Dimension};
 
-use crate::legacy::fft::{
-    fft2_forward_real, fft2_inverse_complex, fft3_forward_real, fft3_inverse_complex,
-};
-use crate::legacy::plan_cache::PlanCache;
-use crate::otf::convert::{psf2otf, psf2otf_3d};
+use crate::core::conv::Convolution;
+use crate::core::fft::filter_real;
+use crate::core::grid::dims3;
+use crate::core::validate::{from_buffer, to_buffer};
 use crate::otf::{Transfer2D, Transfer3D};
 use crate::psf::support::{validate, validate_3d};
 use crate::psf::{Kernel2D, Kernel3D};
 use crate::simulate::noise::{add_gaussian_noise, add_poisson_noise, add_readout_noise};
-use crate::{Error, Result};
+use crate::{Boundary, Error, Result};
 
-/// Blur a 2D image with a spatial PSF using FFT convolution.
+/// Blur a 2D image with a spatial PSF and periodic boundaries.
 ///
-/// `input` uses `(height, width)` order. The PSF is converted to an OTF with
-/// the same dimensions as `input`.
+/// `input` uses `(height, width)` order. The image wraps around at its borders,
+/// as if tiled. Use [`blur_with`] for other border models.
 ///
 /// # Errors
 ///
-/// Returns an error when `input` is empty or non-finite, `psf` is invalid, PSF
-/// to OTF conversion fails, or the frequency-domain product is non-finite.
+/// Returns an error when `input` is empty or non-finite, `psf` is invalid, or
+/// the blurred values are non-finite.
 pub fn blur(input: &Array2<f32>, psf: &Kernel2D) -> Result<Array2<f32>> {
-    validate_input(input)?;
-    validate(psf)?;
+    blur_with(input, psf, Boundary::Periodic)
+}
 
-    let otf = psf2otf(psf, input.dim())?;
-    blur_otf(input, &otf)
+/// Blur a 2D image and choose what lies beyond its borders.
+///
+/// The PSF may extend beyond the frame. The boundary rule applies on each axis.
+/// For a realistic photograph, blur a larger scene and crop it afterwards.
+///
+/// # Examples
+///
+/// A tap one pixel to the right of the origin shifts the row to the right.
+///
+/// ```
+/// use deconvolution::{Boundary, Kernel2D, simulate::blur::{blur, blur_with}};
+/// use ndarray::array;
+///
+/// let row = array![[1., 2., 3.]];
+/// let psf = Kernel2D::new(array![[0., 0., 1.]])?;
+/// assert_eq!(blur(&row, &psf)?, array![[3., 1., 2.]]);
+/// assert_eq!(blur_with(&row, &psf, Boundary::Zero)?, array![[0., 1., 2.]]);
+/// # Ok::<(), deconvolution::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an error when `input` is empty or non-finite, `psf` is invalid, or
+/// the blurred values are non-finite.
+pub fn blur_with(input: &Array2<f32>, psf: &Kernel2D, boundary: Boundary) -> Result<Array2<f32>> {
+    validate(psf)?;
+    convolve(input, psf.as_array(), boundary)
 }
 
 /// Blur a 2D image with a precomputed OTF.
@@ -43,35 +74,50 @@ pub fn blur(input: &Array2<f32>, psf: &Kernel2D) -> Result<Array2<f32>> {
 /// Returns an error when `input` is empty or non-finite, dimensions do not
 /// match, `otf` contains non-finite values, or FFT processing fails.
 pub fn blur_otf(input: &Array2<f32>, otf: &Transfer2D) -> Result<Array2<f32>> {
-    validate_input(input)?;
-    if input.dim() != otf.dims() {
-        return Err(Error::DimensionMismatch);
-    }
-    if !otf.is_finite() {
-        return Err(Error::NonFiniteInput);
-    }
-
-    let mut cache = PlanCache::new();
-    let mut spectrum = fft2_forward_real(input, &mut cache)?;
-    multiply_in_place(&mut spectrum, otf.as_array())?;
-    fft2_inverse_complex(&spectrum, &mut cache)
+    filter_real(input, otf.as_array())
 }
 
-/// Blur a 3D volume with a spatial PSF using FFT convolution.
+/// Blur a 3D volume with a spatial PSF and periodic boundaries.
 ///
-/// `input` uses `(depth, height, width)` order. The PSF is converted to an OTF
-/// with the same dimensions as `input`.
+/// `input` uses `(depth, height, width)` order. The volume wraps around at its
+/// borders. Use [`blur_3d_with`] for other border models.
 ///
 /// # Errors
 ///
-/// Returns an error when `input` is empty or non-finite, `psf` is invalid, PSF
-/// to OTF conversion fails, or the frequency-domain product is non-finite.
+/// Returns an error when `input` is empty or non-finite, `psf` is invalid, or
+/// the blurred values are non-finite.
 pub fn blur_3d(input: &Array3<f32>, psf: &Kernel3D) -> Result<Array3<f32>> {
-    validate_input_3d(input)?;
-    validate_3d(psf)?;
+    blur_3d_with(input, psf, Boundary::Periodic)
+}
 
-    let otf = psf2otf_3d(psf, input.dim())?;
-    blur_otf_3d(input, &otf)
+/// Blur a 3D volume and choose what lies beyond its borders.
+///
+/// The PSF may extend beyond the volume. The boundary rule applies on each axis.
+///
+/// # Examples
+///
+/// ```
+/// use deconvolution::{Boundary, Kernel3D, simulate::blur::blur_3d_with};
+/// use ndarray::array;
+///
+/// let volume = array![[[1.]], [[2.]], [[3.]]];
+/// let psf = Kernel3D::new(array![[[1.]], [[0.]]])?;
+/// let blurred = blur_3d_with(&volume, &psf, Boundary::Replicate)?;
+/// assert_eq!(blurred, array![[[2.]], [[3.]], [[3.]]]);
+/// # Ok::<(), deconvolution::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an error when `input` is empty or non-finite, `psf` is invalid, or
+/// the blurred values are non-finite.
+pub fn blur_3d_with(
+    input: &Array3<f32>,
+    psf: &Kernel3D,
+    boundary: Boundary,
+) -> Result<Array3<f32>> {
+    validate_3d(psf)?;
+    convolve(input, psf.as_array(), boundary)
 }
 
 /// Blur a 3D volume with a precomputed OTF.
@@ -83,18 +129,7 @@ pub fn blur_3d(input: &Array3<f32>, psf: &Kernel3D) -> Result<Array3<f32>> {
 /// Returns an error when `input` is empty or non-finite, dimensions do not
 /// match, `otf` contains non-finite values, or FFT processing fails.
 pub fn blur_otf_3d(input: &Array3<f32>, otf: &Transfer3D) -> Result<Array3<f32>> {
-    validate_input_3d(input)?;
-    if input.dim() != otf.dims() {
-        return Err(Error::DimensionMismatch);
-    }
-    if !otf.is_finite() {
-        return Err(Error::NonFiniteInput);
-    }
-
-    let mut cache = PlanCache::new();
-    let mut spectrum = fft3_forward_real(input, &mut cache)?;
-    multiply_in_place_3d(&mut spectrum, otf.as_array())?;
-    fft3_inverse_complex(&spectrum, &mut cache)
+    filter_real(input, otf.as_array())
 }
 
 /// Blur an image and add optional reproducible noise sources.
@@ -115,9 +150,6 @@ pub fn degrade(
     readout_sigma: Option<f32>,
     seed: u64,
 ) -> Result<Array2<f32>> {
-    validate_input(input)?;
-    validate(psf)?;
-
     let mut degraded = blur(input, psf)?;
 
     if let Some(sigma) = gaussian_sigma {
@@ -133,58 +165,20 @@ pub fn degrade(
     Ok(degraded)
 }
 
-fn multiply_in_place(lhs: &mut Array2<Complex32>, rhs: &Array2<Complex32>) -> Result<()> {
-    if lhs.dim() != rhs.dim() {
-        return Err(Error::DimensionMismatch);
-    }
-
-    for ((y, x), value) in lhs.indexed_iter_mut() {
-        let product = *value * rhs[[y, x]];
-        if !product.is_finite() {
-            return Err(Error::NonFiniteInput);
-        }
-        *value = product;
-    }
-
-    Ok(())
+/// Apply a validated PSF with its original gain on a fixed frame.
+fn convolve<D: Dimension>(
+    input: &Array<f32, D>,
+    psf: &Array<f32, D>,
+    boundary: Boundary,
+) -> Result<Array<f32, D>> {
+    let (values, dims) = to_buffer(input)?;
+    // Kernel constructors keep taps in standard layout.
+    let kernel = psf.as_slice().ok_or(Error::InvalidPsf)?;
+    let operator = Convolution::new(kernel, dims3(psf.shape())?, dims, Some(boundary))?;
+    from_buffer(input, operator.apply(&values))
 }
 
-fn multiply_in_place_3d(lhs: &mut Array3<Complex32>, rhs: &Array3<Complex32>) -> Result<()> {
-    if lhs.dim() != rhs.dim() {
-        return Err(Error::DimensionMismatch);
-    }
-
-    for ((z, y, x), value) in lhs.indexed_iter_mut() {
-        let product = *value * rhs[[z, y, x]];
-        if !product.is_finite() {
-            return Err(Error::NonFiniteInput);
-        }
-        *value = product;
-    }
-
-    Ok(())
-}
-
-fn validate_input(input: &Array2<f32>) -> Result<()> {
-    if input.is_empty() {
-        return Err(Error::EmptyImage);
-    }
-    if input.iter().any(|value| !value.is_finite()) {
-        return Err(Error::NonFiniteInput);
-    }
-    Ok(())
-}
-
-fn validate_input_3d(input: &Array3<f32>) -> Result<()> {
-    if input.is_empty() {
-        return Err(Error::EmptyImage);
-    }
-    if input.iter().any(|value| !value.is_finite()) {
-        return Err(Error::NonFiniteInput);
-    }
-    Ok(())
-}
-
+/// Give each noise source a separate reproducible stream.
 fn derive_seed(seed: u64, lane: u64) -> u64 {
     const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
     seed.wrapping_add(GOLDEN.wrapping_mul(lane.saturating_add(1)))

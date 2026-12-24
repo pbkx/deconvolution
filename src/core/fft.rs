@@ -16,8 +16,9 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::{Fft, FftPlanner};
 
 use super::grid::{Dims, dims3, volume};
+use super::ops::{Accumulator, compensated_sum};
 use super::parallel::{for_chunk_pairs, for_chunks};
-use super::validate::finite;
+use super::validate::{finite, from_buffer};
 use crate::{Error, Result};
 
 /// Edge length of a cache-local tile in the matrix transpose.
@@ -174,17 +175,32 @@ impl RealFft {
     }
 }
 
-/// Full complex spectrum of a real array, in natural FFT order.
-pub(crate) fn fft_forward_real<D: Dimension>(input: &Array<f32, D>) -> Result<Array<Complex32, D>> {
-    let dims = dims3(input.shape())?;
-    let mut data: Vec<Complex64> = input
+/// Promote both components before a spectral product or division.
+pub(crate) fn widen(z: Complex32) -> Complex64 {
+    Complex64::new(f64::from(z.re), f64::from(z.im))
+}
+
+/// Transform in double precision, retaining a small DC component even when
+/// the signed input has large, canceling terms.
+fn real_spectrum<D: Dimension>(input: &Array<f32, D>, dims: Dims) -> Result<Vec<Complex64>> {
+    let mut data: Vec<_> = input
         .iter()
-        .map(|value| Complex64::new(f64::from(*value), 0.0))
+        .map(|&value| Complex64::new(f64::from(value), 0.0))
         .collect();
     if data.iter().any(|value| !value.re.is_finite()) {
         return Err(Error::NonFiniteInput);
     }
-    fft_natural(&mut data, dims, false);
+    let dc = compensated_sum(data.iter().map(|value| value.re));
+    full_transform(&mut data, dims, false);
+    data[0] = Complex64::new(dc, 0.0);
+    Ok(data)
+}
+
+/// Full complex spectrum of a real array, in natural FFT order.
+pub(crate) fn fft_forward_real<D: Dimension>(input: &Array<f32, D>) -> Result<Array<Complex32, D>> {
+    let dims = dims3(input.shape())?;
+    let mut data = real_spectrum(input, dims)?;
+    real_pairs(&mut data, dims);
     let data: Vec<_> = data
         .into_iter()
         .map(|z| Complex32::new(z.re as f32, z.im as f32))
@@ -198,18 +214,179 @@ pub(crate) fn fft_forward_real<D: Dimension>(input: &Array<f32, D>) -> Result<Ar
 /// Real part of the normalized inverse FFT of a full spectrum.
 pub(crate) fn fft_inverse_real<D: Dimension>(input: &Array<Complex32, D>) -> Result<Array<f32, D>> {
     let dims = dims3(input.shape())?;
-    let mut data: Vec<_> = input
-        .iter()
-        .map(|z| Complex64::new(f64::from(z.re), f64::from(z.im)))
-        .collect();
+    let mut data: Vec<_> = input.iter().copied().map(widen).collect();
     if data.iter().any(|value| !value.is_finite()) {
         return Err(Error::NonFiniteInput);
     }
-    fft_natural(&mut data, dims, true);
-    let scale = 1.0 / data.len() as f64;
-    let real: Vec<f32> = data.iter().map(|value| (value.re * scale) as f32).collect();
+    // The origin is the mean of the real spectral samples. Sum them
+    // before pairing so a small term survives between opposite large ones.
+    let origin = compensated_sum(data.iter().map(|v| v.re));
+    real_pairs(&mut data, dims);
+    inverse_real(data, dims, input.raw_dim(), origin)
+}
+
+/// Apply a full transfer function without narrowing the intermediate spectrum.
+/// Even a constant image can have a DC sample outside the `f32` range.
+pub(crate) fn filter_real<D: Dimension>(
+    input: &Array<f32, D>,
+    transfer: &Array<Complex32, D>,
+) -> Result<Array<f32, D>> {
+    let dims = dims3(input.shape())?;
+    if input.shape() != transfer.shape() {
+        return Err(Error::DimensionMismatch);
+    }
+    // Transfers are validated and stored in natural row-major order.
+    let transfer = transfer.as_slice().ok_or(Error::InvalidTransfer)?;
+    let dc = transfer[0];
+    let first = *input.first().ok_or(Error::EmptyImage)?;
+    // A uniform field has only DC. A constant transfer acts independently
+    // on each sample. Neither case should mix bright and faint pixels.
+    if input.iter().all(|&v| v == first) || transfer.iter().all(|&h| h == dc) {
+        let gain = f64::from(dc.re);
+        return from_buffer(
+            input,
+            input
+                .iter()
+                .map(|&v| (f64::from(v) * gain) as f32)
+                .collect(),
+        );
+    }
+    let mut work = FftWorkspace {
+        real: input.iter().copied().map(f64::from).collect(),
+        ..FftWorkspace::default()
+    };
+    if work.real.iter().any(|v| !v.is_finite()) {
+        return Err(Error::NonFiniteInput);
+    }
+    let plan = RealFft::new(dims)?;
+    if work.real[1..].iter().all(|&v| v == 0.0) {
+        work.spectrum
+            .resize(plan.spectrum_len(), Complex64::from(f64::from(first)));
+    } else {
+        let sum = compensated_sum(work.real.iter().copied());
+        plan.forward(&mut work);
+        work.spectrum[0] = Complex64::from(sum);
+    }
+    let origin = plan.apply_transfer(&mut work.spectrum, transfer);
+    plan.inverse(&mut work);
+    work.real[0] = origin / input.len() as f64;
+    from_buffer(input, work.real.into_iter().map(|v| v as f32).collect())
+}
+
+impl RealFft {
+    /// Apply a natural-order transfer to the packed spectrum. The origin
+    /// is accumulated before combining opposite frequencies so that small
+    /// terms survive cancellation of much larger ones.
+    fn apply_transfer(&self, data: &mut [Complex64], transfer: &[Complex32]) -> f64 {
+        let [depth, height, width] = self.dims;
+        let mut origin = Accumulator::default();
+        // The last pass leaves depth contiguous for volumes and height
+        // contiguous for images. Read the transfer in row-major order.
+        let packed = |z, y, x| {
+            if depth == 1 {
+                x * height + y
+            } else {
+                (y * self.half + x) * depth + z
+            }
+        };
+        for z in 0..depth {
+            for y in 0..height {
+                let mz = mirror(z, depth);
+                let my = mirror(y, height);
+                let row = (z * height + y) * width;
+                let other = (mz * height + my) * width;
+                for x in 0..self.half {
+                    let both = x == 0 || x * 2 == width;
+                    if both && row > other {
+                        continue;
+                    }
+                    let i = row + x;
+                    let j = other + mirror(x, width);
+                    let k = packed(z, y, x);
+                    let value = if both {
+                        (data[k] + data[packed(mz, my, x)].conj()) * 0.5
+                    } else {
+                        data[k]
+                    };
+                    let left = widen(transfer[i]);
+                    let right = widen(transfer[j]);
+                    origin.add(value.re * left.re);
+                    if i != j {
+                        origin.add(value.re * right.re);
+                        origin.add(value.im * right.im);
+                        origin.add(-value.im * left.im);
+                    }
+                    data[k] = value * ((left + right.conj()) * 0.5);
+                    if both && i != j {
+                        data[packed(mz, my, x)] = data[k].conj();
+                    }
+                }
+            }
+        }
+        origin.total()
+    }
+}
+
+/// Index of the negative frequency on a periodic axis.
+fn mirror(index: usize, len: usize) -> usize {
+    if index == 0 { 0 } else { len - index }
+}
+
+/// Pair opposite frequencies along every axis. A real signal has conjugate
+/// pairs, and only the Hermitian part of a transfer contributes to real output.
+/// Remove the discarded imaginary signal before it can swamp the real part.
+fn real_pairs(data: &mut [Complex64], [depth, height, width]: Dims) {
+    for z in 0..depth {
+        for y in 0..height {
+            let row = (z * height + y) * width;
+            let other = (mirror(z, depth) * height + mirror(y, height)) * width;
+            if row > other {
+                continue;
+            }
+            let end = if row == other { width / 2 + 1 } else { width };
+            for x in 0..end {
+                let i = row + x;
+                let j = other + mirror(x, width);
+                let value = (data[i] + data[j].conj()) * 0.5;
+                data[i] = value;
+                if i != j {
+                    data[j] = value.conj();
+                }
+            }
+        }
+    }
+}
+
+/// Transform uniform arrays and impulses at index zero exactly. Otherwise
+/// roundoff can introduce energy at frequencies that should be absent.
+fn full_transform(data: &mut Vec<Complex64>, dims: Dims, inverse: bool) {
+    let first = data[0];
+    if data[1..].iter().all(|&z| z == ZERO) {
+        data.fill(first);
+    } else if data[1..].iter().all(|&z| z == first) {
+        data[0] = first * data.len() as f64;
+        data[1..].fill(ZERO);
+    } else {
+        fft_natural(data, dims, inverse);
+    }
+}
+
+/// Scale the real output of the inverse transform before narrowing it.
+fn inverse_real<D: Dimension>(
+    mut data: Vec<Complex64>,
+    dims: Dims,
+    shape: D,
+    origin: f64,
+) -> Result<Array<f32, D>> {
+    full_transform(&mut data, dims, true);
+    data[0].re = origin;
+    let len = data.len() as f64;
+    let real: Vec<f32> = data
+        .into_iter()
+        .map(|value| (value.re / len) as f32)
+        .collect();
     finite(&real)?;
-    Array::from_shape_vec(input.raw_dim(), real).map_err(|_| Error::DimensionMismatch)
+    Array::from_shape_vec(shape, real).map_err(|_| Error::DimensionMismatch)
 }
 
 /// Complex transform over all axes, leaving the buffer in its input layout.

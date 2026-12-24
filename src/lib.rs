@@ -79,6 +79,11 @@
 //!
 //! ## PSF and OTF API
 //!
+//! The [PSF origin](psf) is at zero-based index `len / 2` on each axis.
+//! To preserve the mean under periodic blur, use [`Kernel2D::normalized`]
+//! or [`Kernel3D::normalized`] for spatial kernels and
+//! [`Transfer2D::with_unit_dc`] or [`Transfer3D::with_unit_dc`] for OTFs.
+//!
 //! Kernel and transfer types:
 //!
 //! - [`Kernel2D`], [`Kernel3D`]
@@ -257,9 +262,14 @@
 //!
 //! Fixtures: Synthetic images and volumes for tests, examples, and benchmarks.
 //!
+//! Spatial blur defaults to periodic boundaries. Use the `_with` variants to
+//! choose a different [`Boundary`].
+//!
 //! - [`simulate::blur::blur`]
+//! - [`simulate::blur::blur_with`]
 //! - [`simulate::blur::blur_otf`]
 //! - [`simulate::blur::blur_3d`]
+//! - [`simulate::blur::blur_3d_with`]
 //! - [`simulate::blur::blur_otf_3d`]
 //! - [`simulate::blur::degrade`]
 //! - [`simulate::noise::add_gaussian_noise`]
