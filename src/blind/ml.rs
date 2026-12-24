@@ -1,34 +1,21 @@
+//! Maximum likelihood uses the same alternating Poisson updates as blind RL.
+
 use image::DynamicImage;
 use ndarray::Array2;
 
 use crate::psf::{Kernel2D, PsfConstraint};
-use crate::{Error, Result};
+use crate::{Boundary, Result};
 
-use super::BlindOutput;
-use super::rl::{BlindPoissonEm, restore_poisson_em_array2, restore_poisson_em_dynamic};
+use super::{BlindOutput, BlindRichardsonLucy, rl};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 /// Configuration for blind maximum-likelihood deconvolution.
 ///
-/// This shares the same Poisson EM restoration core as blind Richardson-Lucy.
+/// This shares the same Poisson EM restoration core as
+/// [`super::BlindRichardsonLucy`], including its sensitivity to the initial PSF.
 pub struct BlindMaximumLikelihood {
-    iterations: usize,
-    relative_update_tolerance: Option<f32>,
-    filter_epsilon: f32,
-    psf_constraints: Vec<PsfConstraint>,
-    collect_history: bool,
-}
-
-impl Default for BlindMaximumLikelihood {
-    fn default() -> Self {
-        Self {
-            iterations: 30,
-            relative_update_tolerance: None,
-            filter_epsilon: 1e-6,
-            psf_constraints: vec![PsfConstraint::Nonnegative, PsfConstraint::NormalizeSum],
-            collect_history: true,
-        }
-    }
+    /// Settings shared with blind Richardson-Lucy.
+    inner: BlindRichardsonLucy,
 }
 
 impl BlindMaximumLikelihood {
@@ -37,29 +24,36 @@ impl BlindMaximumLikelihood {
         Self::default()
     }
 
-    /// Set the maximum alternating image/PSF iteration count.
+    /// Set the maximum number of alternating updates. Defaults to 10.
     pub fn iterations(mut self, value: usize) -> Self {
-        self.iterations = value;
+        self.inner = self.inner.iterations(value);
         self
     }
 
-    /// Set the relative update stopping tolerance.
+    /// Stop when both relative update norms are at most this tolerance.
     ///
     /// `None` disables this stopping criterion.
     pub fn relative_update_tolerance(mut self, value: Option<f32>) -> Self {
-        self.relative_update_tolerance = value;
+        self.inner = self.inner.relative_update_tolerance(value);
         self
     }
 
-    /// Set the positive denominator floor used in multiplicative updates.
+    /// Set the minimum prediction as a fraction of each observed count.
+    ///
+    /// Defaults to `1e-6`. Fractions above one use the count itself.
     pub fn filter_epsilon(mut self, value: f32) -> Self {
-        self.filter_epsilon = value;
+        self.inner = self.inner.filter_epsilon(value);
         self
     }
 
-    /// Replace the PSF constraints applied after each PSF update.
+    /// Replace the PSF constraints. Support masks apply to the starting
+    /// kernel and excluded taps stay zero throughout the updates.
+    ///
+    /// The initial PSF is normalized. Include [`PsfConstraint::NormalizeSum`]
+    /// to keep unit gain throughout the run. Otherwise image and PSF
+    /// brightness are determined only jointly.
     pub fn psf_constraints(mut self, value: Vec<PsfConstraint>) -> Self {
-        self.psf_constraints = value;
+        self.inner = self.inner.psf_constraints(value);
         self
     }
 
@@ -67,22 +61,24 @@ impl BlindMaximumLikelihood {
     ///
     /// The mask shape must match the PSF shape used by the solver.
     pub fn support_mask(mut self, mask: Array2<bool>) -> Self {
-        if let Some(index) = self
-            .psf_constraints
-            .iter()
-            .position(|constraint| matches!(constraint, PsfConstraint::NormalizeSum))
-        {
-            self.psf_constraints
-                .insert(index, PsfConstraint::SupportMask(mask));
-        } else {
-            self.psf_constraints.push(PsfConstraint::SupportMask(mask));
-        }
+        self.inner = self.inner.support_mask(mask);
+        self
+    }
+
+    /// Assume what surrounds the frame.
+    ///
+    /// By default the solver estimates the strip outside the frame that the PSF can
+    /// see, which suits most images. Set [`Boundary::Zero`] for objects on a truly
+    /// black background, or [`Boundary::Periodic`] for data made with
+    /// [`crate::simulate::blur::blur`].
+    pub fn boundary(mut self, value: Boundary) -> Self {
+        self.inner = self.inner.boundary(value);
         self
     }
 
     /// Enable or disable objective and update histories in [`super::BlindReport`].
     pub fn collect_history(mut self, value: bool) -> Self {
-        self.collect_history = value;
+        self.inner = self.inner.collect_history(value);
         self
     }
 }
@@ -111,45 +107,14 @@ pub fn maximum_likelihood_with(
     initial_psf: &Kernel2D,
     config: &BlindMaximumLikelihood,
 ) -> Result<BlindOutput<DynamicImage>> {
-    validate_config(config)?;
-    let poisson = blind_poisson_em(config);
-    restore_poisson_em_dynamic(image, initial_psf, &poisson)
+    rl::richardson_lucy_with(image, initial_psf, &config.inner)
 }
 
+/// Restore an ndarray through the shared alternating solver.
 pub(crate) fn maximum_likelihood_array2_with(
     image: &Array2<f32>,
     initial_psf: &Kernel2D,
     config: &BlindMaximumLikelihood,
 ) -> Result<BlindOutput<Array2<f32>>> {
-    validate_config(config)?;
-    let poisson = blind_poisson_em(config);
-    restore_poisson_em_array2(image, initial_psf, &poisson)
-}
-
-fn blind_poisson_em(config: &BlindMaximumLikelihood) -> BlindPoissonEm {
-    BlindPoissonEm {
-        iterations: config.iterations,
-        relative_update_tolerance: config.relative_update_tolerance,
-        filter_epsilon: config.filter_epsilon,
-        psf_constraints: config.psf_constraints.clone(),
-        collect_history: config.collect_history,
-    }
-}
-
-fn validate_config(config: &BlindMaximumLikelihood) -> Result<()> {
-    if config.iterations == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    if let Some(tol) = config.relative_update_tolerance
-        && (!tol.is_finite() || tol < 0.0)
-    {
-        return Err(Error::InvalidParameter);
-    }
-    if !config.filter_epsilon.is_finite() || config.filter_epsilon <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    if config.psf_constraints.is_empty() {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
+    rl::richardson_lucy_array2_with(image, initial_psf, &config.inner)
 }

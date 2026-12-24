@@ -102,17 +102,27 @@ pub fn gaussian3d(dims: (usize, usize, usize), sigma: f32) -> Result<Kernel3D> {
 /// Returns an error for non-positive length, non-finite parameters, non-finite
 /// samples, or a kernel that cannot be normalized.
 pub fn motion_linear(length: f32, angle_deg: f32) -> Result<Kernel2D> {
+    motion_profile(length, angle_deg, None)
+}
+
+/// Limit the natural square to the requested support before allocation.
+/// A long motion blur can be fitted on a single row.
+pub(crate) fn motion_profile(
+    length: f32,
+    angle_deg: f32,
+    limit: Option<(usize, usize)>,
+) -> Result<Kernel2D> {
     positive(length)?;
     if !angle_deg.is_finite() {
         return Err(Error::InvalidParameter);
     }
 
-    let side = odd_size_from_length(length)?;
+    let dims = bounded_support(odd_size_from_length(length)?, limit)?;
     let (dir_x, dir_y) = direction(angle_deg);
     let half = (f64::from(length) - 1.0).max(0.0) * 0.5;
-    let profile = Array2::from_shape_fn((side, side), |(y, x)| {
-        let px = offset(x, side);
-        let py = offset(y, side);
+    let profile = Array2::from_shape_fn(dims, |(y, x)| {
+        let px = offset(x, dims.1);
+        let py = offset(y, dims.0);
         // Perpendicular distance to the line, plus any distance past its ends.
         let across = px * dir_y - py * dir_x;
         let past = ((px * dir_x + py * dir_y).abs() - half).max(0.0);
@@ -120,6 +130,14 @@ pub fn motion_linear(length: f32, angle_deg: f32) -> Result<Kernel2D> {
         (1.0 - distance).max(0.0)
     });
     Kernel2D::new(unit_profile(profile)?)
+}
+
+/// Crop each axis about its discrete origin, leaving shorter axes for padding.
+fn bounded_support(side: usize, limit: Option<(usize, usize)>) -> Result<(usize, usize)> {
+    let (height, width) = limit.unwrap_or((side, side));
+    let dims = (height.min(side), width.min(side));
+    validate_dims_2d(dims)?;
+    Ok(dims)
 }
 
 /// Build a normalized circular disk PSF.
@@ -156,22 +174,27 @@ pub fn pillbox(radius: f32) -> Result<Kernel2D> {
 /// Returns an error for non-positive or non-finite `radius`, non-finite samples,
 /// or a kernel that cannot be normalized.
 pub fn defocus(radius: f32) -> Result<Kernel2D> {
+    defocus_profile(radius, None)
+}
+
+/// Sample only the part of an antialiased disk that will be retained.
+pub(crate) fn defocus_profile(radius: f32, limit: Option<(usize, usize)>) -> Result<Kernel2D> {
     positive(radius)?;
-    let side = odd_size_from_radius(radius)?;
+    let (height, width) = bounded_support(odd_size_from_radius(radius)?, limit)?;
     let samples = 8_usize;
     let sample_scale = samples as f64;
     let radius2 = f64::from(radius).powi(2);
-    let mut kernel = Array2::zeros((side, side));
+    let mut kernel = Array2::zeros((height, width));
 
-    for y in 0..side {
-        for x in 0..side {
+    for y in 0..height {
+        for x in 0..width {
             let mut inside = 0_usize;
             for sy in 0..samples {
                 let oy = ((sy as f64) + 0.5) / sample_scale - 0.5;
-                let py = offset(y, side) + oy;
+                let py = offset(y, height) + oy;
                 for sx in 0..samples {
                     let ox = ((sx as f64) + 0.5) / sample_scale - 0.5;
-                    let px = offset(x, side) + ox;
+                    let px = offset(x, width) + ox;
                     if px * px + py * py <= radius2 {
                         inside += 1;
                     }
@@ -183,7 +206,7 @@ pub fn defocus(radius: f32) -> Result<Kernel2D> {
 
     // A disk smaller than a subpixel can miss all grid points.
     if kernel.iter().all(|value| *value <= 0.0) {
-        kernel[[side / 2, side / 2]] = 1.0;
+        kernel[[height / 2, width / 2]] = 1.0;
     }
 
     normalize_kernel2d(kernel)
@@ -289,6 +312,7 @@ fn normalize_kernel3d(kernel: Array3<f32>) -> Result<Kernel3D> {
 fn binary_disk(radius: f32) -> Result<Array2<f32>> {
     positive(radius)?;
     let side = odd_size_from_radius(radius)?;
+    validate_dims_2d((side, side))?;
     let radius2 = f64::from(radius).powi(2);
 
     let mut kernel = Array2::zeros((side, side));
@@ -320,7 +344,8 @@ fn odd_size_from_radius(radius: f32) -> Result<usize> {
     odd_size(diameter)
 }
 
-/// Round up to an odd side length and check the resulting square before allocation.
+/// Round up to an odd, addressable side. Validate the full allocation
+/// after any crop, since the requested support can be a single row.
 fn odd_size(value: usize) -> Result<usize> {
     if value == 0 {
         return Err(Error::InvalidParameter);
@@ -328,7 +353,7 @@ fn odd_size(value: usize) -> Result<usize> {
     let side = value
         .checked_add(1 - value % 2)
         .ok_or(Error::InvalidParameter)?;
-    validate_dims_2d((side, side))?;
+    validate_dims_2d((1, side))?;
     Ok(side)
 }
 

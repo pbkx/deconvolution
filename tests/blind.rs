@@ -10,7 +10,7 @@ use deconvolution::psf::init::uniform;
 use deconvolution::simulate::blur::blur;
 use deconvolution::simulate::noise::add_poisson_noise;
 use deconvolution::simulate::phantom::checkerboard_2d;
-use deconvolution::{Error, Kernel2D, StopReason};
+use deconvolution::{Boundary, Error, Kernel2D, StopReason};
 use image::{DynamicImage, GrayImage, ImageBuffer, Luma, LumaA, RgbImage, RgbaImage};
 use ndarray::{Array2, array};
 
@@ -161,7 +161,8 @@ fn blind_richardson_lucy_improves_motion_blur_restoration() {
         &degraded_image,
         &initial_psf,
         &BlindRichardsonLucy::new()
-            .iterations(24)
+            .iterations(10)
+            .boundary(Boundary::Periodic)
             .filter_epsilon(1e-3)
             .collect_history(true),
     )
@@ -368,7 +369,8 @@ fn blind_maximum_likelihood_is_finite_and_restorative() {
         &degraded_image,
         &initial_psf,
         &BlindMaximumLikelihood::new()
-            .iterations(24)
+            .iterations(10)
+            .boundary(Boundary::Periodic)
             .filter_epsilon(1e-3)
             .collect_history(true),
     )

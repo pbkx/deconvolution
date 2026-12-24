@@ -435,10 +435,10 @@ fn kl(count: f64, mean: f64, difference: f64) -> f64 {
 }
 
 /// Generalized Kullback-Leibler divergence for positive predictions.
-pub(crate) fn divergence(counts: &[f32], predicted: &[f32]) -> f64 {
+pub(crate) fn divergence(counts: &[f32], predicted: &[f64]) -> f64 {
     debug_assert_eq!(counts.len(), predicted.len());
     compensated_sum(counts.iter().zip(predicted).map(|(&count, &value)| {
-        let (count, value) = (f64::from(count), f64::from(value));
+        let count = f64::from(count);
         kl(count, value, value - count)
     }))
 }

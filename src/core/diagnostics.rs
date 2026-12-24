@@ -22,7 +22,7 @@ pub struct SolveReport {
 }
 
 /// Narrow a finite diagnostic for display, preserving its sign and zero status.
-pub(super) fn history_value(value: f64) -> f32 {
+pub(crate) fn history_value(value: f64) -> f32 {
     if value == 0.0 || !value.is_finite() {
         return value as f32;
     }

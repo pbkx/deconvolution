@@ -306,15 +306,16 @@ Configuration types:
 
 ### Blind Deconvolution
 
-Blind workflows estimate both the restored image and the PSF.
-Image-facing blind workflows support Gray and GrayAlpha `DynamicImage` variants
-for u8 and u16 samples.
+Prefer `blind::parametric` when you know the blur family. It fits a PSF from
+the image spectrum, then restores the image once. To choose your own restoration
+method, call `blind::estimate_parametric_psf` on an `Array2<f32>` for the model,
+kernel and estimated noise level.
 
-- `blind::richardson_lucy`
-- `blind::maximum_likelihood`
-- `blind::parametric`
-
-`blind::maximum_likelihood` shares the same Poisson EM restoration core as blind Richardson-Lucy.
+`blind::richardson_lucy` and `blind::maximum_likelihood` share a free-form
+Poisson solver. Both default to ten alternating updates. Start with a close
+estimate of the kernel. A uniform guess can make the image worse even after a
+few iterations. Image entry points accept 8-bit and 16-bit grayscale with
+optional alpha.
 
 Configuration and output types:
 
@@ -324,6 +325,7 @@ Configuration and output types:
 - `BlindOutput<I>`
 - `BlindReport`
 - `ParametricPsf`
+- `ParametricEstimate`
 - `PsfConstraint`
 
 PSF constraints:

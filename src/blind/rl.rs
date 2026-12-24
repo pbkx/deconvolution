@@ -1,38 +1,63 @@
+//! Free-form blind Richardson-Lucy restoration.
+
 use image::DynamicImage;
 use ndarray::Array2;
 
-use crate::legacy::convert::{dynamic_luma_to_array2, rebuild_luma_dynamic_like};
-use crate::legacy::projections::project_nonnegative_2d;
-use crate::legacy::stopping::{StopCriteria, check_stop};
-use crate::legacy::validate::finite_real_2d;
+use crate::core::conv::Convolution;
+use crate::core::convert::{is_integer_gray, read_planar, write_planar};
+use crate::core::ops::{compensated_sum, peak, relative_change, sum};
+use crate::core::stopping::Limits;
+use crate::core::validate::{finite, from_buffer, positive, to_buffer};
 use crate::psf::constraints::apply_constraints;
-use crate::psf::support::{flip, validate};
+use crate::psf::support::fit_to_dims;
 use crate::psf::{Kernel2D, PsfConstraint};
-use crate::simulate::blur::blur;
-use crate::{Error, Result, StopReason};
+use crate::solvers::poisson::divergence;
+use crate::solvers::setup::{UnitPsf, positive_start};
+use crate::{Boundary, Error, Result, StopReason};
 
 use super::{BlindOutput, BlindReport};
+
+/// PSF updates per image update.
+///
+/// The PSF has far fewer unknowns than the image. Letting it settle first keeps
+/// the image from absorbing PSF errors.
+const PSF_STEPS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 /// Configuration for blind Richardson-Lucy deconvolution.
 ///
-/// The solver alternates image and PSF updates and applies configured
-/// [`PsfConstraint`] values after PSF updates.
+/// Each of the ten default iterations updates the image once and the PSF
+/// five times. Both updates divide by the sensitivity to the observed frame.
+/// The initial PSF must be nonnegative, have positive mass and fit the frame.
+/// Negative observations are clipped to zero.
+///
+/// The problem has many solutions and no image prior selects among them. Results
+/// therefore depend on the initial PSF, and too many iterations sharpen noise.
+/// A uniform starting PSF can make the result worse. Prefer [`super::parametric`]
+/// when the kind of blur is known.
 pub struct BlindRichardsonLucy {
+    /// Maximum alternating updates.
     iterations: usize,
+    /// Tolerance on both relative changes.
     relative_update_tolerance: Option<f32>,
+    /// Denominator floor relative to the local count.
     filter_epsilon: f32,
+    /// Projection of the initial support and control of PSF gain.
     psf_constraints: Vec<PsfConstraint>,
+    /// Frame extension, estimated when omitted.
+    boundary: Option<Boundary>,
+    /// Whether to compute and store per-iteration diagnostics.
     collect_history: bool,
 }
 
 impl Default for BlindRichardsonLucy {
     fn default() -> Self {
         Self {
-            iterations: 30,
+            iterations: 10,
             relative_update_tolerance: None,
             filter_epsilon: 1e-6,
             psf_constraints: vec![PsfConstraint::Nonnegative, PsfConstraint::NormalizeSum],
+            boundary: None,
             collect_history: true,
         }
     }
@@ -44,13 +69,13 @@ impl BlindRichardsonLucy {
         Self::default()
     }
 
-    /// Set the maximum alternating image/PSF iteration count.
+    /// Set the maximum number of alternating updates. Defaults to 10.
     pub fn iterations(mut self, value: usize) -> Self {
         self.iterations = value;
         self
     }
 
-    /// Set the relative update stopping tolerance.
+    /// Stop when both relative update norms are at most this tolerance.
     ///
     /// `None` disables this stopping criterion.
     pub fn relative_update_tolerance(mut self, value: Option<f32>) -> Self {
@@ -58,13 +83,20 @@ impl BlindRichardsonLucy {
         self
     }
 
-    /// Set the positive denominator floor used in multiplicative updates.
+    /// Set the minimum prediction as a fraction of each observed count.
+    ///
+    /// Defaults to `1e-6`. Fractions above one use the count itself.
     pub fn filter_epsilon(mut self, value: f32) -> Self {
         self.filter_epsilon = value;
         self
     }
 
-    /// Replace the PSF constraints applied after each PSF update.
+    /// Replace the PSF constraints. Support masks apply to the starting
+    /// kernel and excluded taps stay zero throughout the updates.
+    ///
+    /// The initial PSF is normalized. Include [`PsfConstraint::NormalizeSum`]
+    /// to keep unit gain throughout the run. Otherwise image and PSF
+    /// brightness are determined only jointly.
     pub fn psf_constraints(mut self, value: Vec<PsfConstraint>) -> Self {
         self.psf_constraints = value;
         self
@@ -87,31 +119,36 @@ impl BlindRichardsonLucy {
         self
     }
 
+    /// Assume what surrounds the frame.
+    ///
+    /// By default the solver estimates the strip outside the frame that the PSF can
+    /// see, which suits most images. Set [`Boundary::Zero`] for objects on a truly
+    /// black background, or [`Boundary::Periodic`] for data made with
+    /// [`crate::simulate::blur::blur`].
+    pub fn boundary(mut self, value: Boundary) -> Self {
+        self.boundary = Some(value);
+        self
+    }
+
     /// Enable or disable objective and update histories in [`BlindReport`].
     pub fn collect_history(mut self, value: bool) -> Self {
         self.collect_history = value;
         self
     }
-}
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BlindPoissonEm {
-    pub(crate) iterations: usize,
-    pub(crate) relative_update_tolerance: Option<f32>,
-    pub(crate) filter_epsilon: f32,
-    pub(crate) psf_constraints: Vec<PsfConstraint>,
-    pub(crate) collect_history: bool,
-}
-
-impl BlindPoissonEm {
-    fn from_richardson_lucy(config: &BlindRichardsonLucy) -> Self {
-        Self {
-            iterations: config.iterations,
-            relative_update_tolerance: config.relative_update_tolerance,
-            filter_epsilon: config.filter_epsilon,
-            psf_constraints: config.psf_constraints.clone(),
-            collect_history: config.collect_history,
+    /// Validate iteration limits and multiplicative update settings.
+    fn validate(&self) -> Result<()> {
+        Limits {
+            iterations: self.iterations,
+            tolerance: self.relative_update_tolerance,
+            collect_history: self.collect_history,
         }
+        .validate()?;
+        positive(self.filter_epsilon)?;
+        if self.psf_constraints.is_empty() {
+            return Err(Error::InvalidParameter);
+        }
+        Ok(())
     }
 }
 
@@ -139,335 +176,243 @@ pub fn richardson_lucy_with(
     initial_psf: &Kernel2D,
     config: &BlindRichardsonLucy,
 ) -> Result<BlindOutput<DynamicImage>> {
-    validate_config(config)?;
-    let poisson = BlindPoissonEm::from_richardson_lucy(config);
-    restore_poisson_em_dynamic(image, initial_psf, &poisson)
+    config.validate()?;
+    restore_gray(image, |observed| {
+        richardson_lucy_array2_with(observed, initial_psf, config)
+    })
 }
 
-pub(crate) fn richardson_lucy_array2_with(
-    image: &Array2<f32>,
-    initial_psf: &Kernel2D,
-    config: &BlindRichardsonLucy,
-) -> Result<BlindOutput<Array2<f32>>> {
-    validate_config(config)?;
-    let poisson = BlindPoissonEm::from_richardson_lucy(config);
-    restore_poisson_em_array2(image, initial_psf, &poisson)
-}
-
-pub(crate) fn restore_poisson_em_dynamic(
+/// Run a blind solver on the gray channel, keeping the original depth and alpha.
+pub(super) fn restore_gray(
     image: &DynamicImage,
-    initial_psf: &Kernel2D,
-    config: &BlindPoissonEm,
+    solve: impl FnOnce(&Array2<f32>) -> Result<BlindOutput<Array2<f32>>>,
 ) -> Result<BlindOutput<DynamicImage>> {
-    let observed = dynamic_luma_to_array2(image)?;
-    let output = restore_poisson_em_array2(&observed, initial_psf, config)?;
-    let restored = rebuild_luma_dynamic_like(image, &output.image)?;
+    if !is_integer_gray(image) {
+        return Err(Error::UnsupportedPixelType);
+    }
+    let planar = read_planar(image)?;
+    let gray = planar.color.into_iter().next().ok_or(Error::EmptyImage)?;
+    let observed = Array2::from_shape_vec((planar.height, planar.width), gray)
+        .map_err(|_| Error::DimensionMismatch)?;
+    let output = solve(&observed)?;
+    let (restored, _) = to_buffer(&output.image)?;
     Ok(BlindOutput {
-        image: restored,
+        image: write_planar(image, &[restored])?,
         psf: output.psf,
         report: output.report,
     })
 }
 
-pub(crate) fn restore_poisson_em_array2(
+/// Alternate one image step with several PSF steps using the same frame geometry.
+pub(crate) fn richardson_lucy_array2_with(
     image: &Array2<f32>,
     initial_psf: &Kernel2D,
-    config: &BlindPoissonEm,
+    config: &BlindRichardsonLucy,
 ) -> Result<BlindOutput<Array2<f32>>> {
-    validate(initial_psf)?;
-    validate_blind_poisson_em_config(config)?;
-
-    let mut observed = image.as_standard_layout().to_owned();
-    observed = project_nonnegative_2d(&observed)?;
-    finite_real_2d(&observed)?;
-
-    let mut image_estimate = observed.to_owned();
-    let mut psf_estimate = initialize_psf(initial_psf, observed.dim(), &config.psf_constraints)?;
-    let criteria = StopCriteria {
-        max_iterations: config.iterations,
-        relative_update_tol: config.relative_update_tolerance,
-        objective_plateau_window: 0,
-        objective_plateau_tol: 0.0,
-        divergence_factor: f32::MAX,
+    config.validate()?;
+    let (mut observed, dims) = to_buffer(image)?;
+    for value in &mut observed {
+        *value = value.max(0.0);
+    }
+    let (height, width) = initial_psf.dims();
+    if height > dims[1] || width > dims[2] {
+        return Err(Error::DimensionMismatch);
+    }
+    if initial_psf.as_array().iter().any(|&value| value < 0.0) {
+        return Err(Error::InvalidPsf);
+    }
+    let projected = apply_constraints(initial_psf, &config.psf_constraints)?;
+    let mut psf = UnitPsf::new(projected.as_array())?;
+    // Zero taps stay zero under every multiplicative update. Keep padding
+    // out of both the working grid and the estimated exterior.
+    psf.trim_padding()?;
+    let mut operator = psf.operator(dims, config.boundary)?;
+    let mut taps = psf.values;
+    // Multiplicative updates preserve all zeros, including every excluded tap.
+    let normalize = config
+        .psf_constraints
+        .contains(&PsfConstraint::NormalizeSum);
+    let epsilon = f64::from(config.filter_epsilon.min(1.0));
+    let ones = vec![1.0_f32; observed.len()];
+    let mut sensitivity = operator.adjoint_f64(&ones);
+    // An initially unreachable count can never influence an active tap.
+    // Keep it for the objective, but exclude it from the working scale and
+    // every update so it cannot swamp the measurable signal.
+    let mut signal = std::borrow::Cow::Borrowed(observed.as_slice());
+    for index in operator.unreachable_rows(&sensitivity) {
+        signal.to_mut()[index] = 0.0;
+    }
+    // Preserve positive fractions of faint counts between multiplicative
+    // steps. Scaling up by a power of two retains every input bit.
+    let maximum = peak(&signal);
+    let scale = if maximum > 0.0 && maximum < 1.0 {
+        let scale = 2.0_f64.powi(-(f64::from(maximum).log2().floor() as i32));
+        for count in signal.to_mut() {
+            *count = (f64::from(*count) * scale) as f32;
+        }
+        scale
+    } else {
+        1.0
     };
+    let mut estimate = positive_start(&signal, &operator, &sensitivity);
+    let mut report = BlindReport::new();
+    if peak(&estimate) == 0.0 {
+        report.stop_reason = StopReason::RelativeUpdate;
+    } else {
+        for iteration in 1..=config.iterations {
+            if iteration > 1 {
+                sensitivity = operator.adjoint_f64(&ones);
+            }
+            let next_image = {
+                let ratio = ratios(&signal, &operator, &estimate, &taps, normalize, epsilon)?;
+                let gain = operator.backproject(&ratio, &sensitivity);
+                update(&estimate, &gain, &sensitivity, &ratio, false)?
+            };
 
-    let mut objective_history = Vec::with_capacity(config.iterations);
-    let mut image_update_history = Vec::with_capacity(config.iterations);
-    let mut psf_update_history = Vec::with_capacity(config.iterations);
-    let mut stop_reason = StopReason::MaxIterations;
+            let exposure = operator.kernel_sensitivity(&next_image);
+            let previous = taps.clone();
+            for _ in 0..PSF_STEPS {
+                let ratio = ratios(&signal, &operator, &next_image, &taps, normalize, epsilon)?;
+                let gain = operator.kernel_adjoint_f64(&next_image, &ratio, |i| taps[i] != 0.0);
+                taps = update(&taps, &gain, &exposure, &ratio, normalize)?;
+                if peak(&taps) == 0.0 {
+                    return Err(Error::InvalidPsf);
+                }
+                operator.set_kernel(&taps)?;
+            }
 
-    for iteration in 0..config.iterations {
-        let predicted_for_image = blur(&image_estimate, &psf_estimate)?;
-        let ratio_for_image =
-            multiplicative_ratio(&observed, &predicted_for_image, config.filter_epsilon)?;
-        let psf_flipped = flip(&psf_estimate)?;
-        let image_correction = blur(&ratio_for_image, &psf_flipped)?;
-        let mut next_image = elementwise_mul(&image_estimate, &image_correction)?;
-        next_image = project_nonnegative_2d(&next_image)?;
-
-        let predicted_for_psf = blur(&next_image, &psf_estimate)?;
-        let ratio_for_psf =
-            multiplicative_ratio(&observed, &predicted_for_psf, config.filter_epsilon)?;
-        let psf_correction =
-            psf_update_correction(&ratio_for_psf, &next_image, psf_estimate.dims())?;
-        let mut next_psf = update_psf(&psf_estimate, &psf_correction, config.filter_epsilon)?;
-        next_psf = apply_constraints(&next_psf, &config.psf_constraints)?;
-
-        let predicted = blur(&next_image, &next_psf)?;
-        let objective = poisson_objective(&observed, &predicted, config.filter_epsilon)?;
-        let image_update = relative_update_norm(&next_image, &image_estimate)?;
-        let psf_update = relative_update_norm(next_psf.as_array(), psf_estimate.as_array())?;
-        let combined_update = image_update.max(psf_update);
-
-        objective_history.push(objective);
-        image_update_history.push(image_update);
-        psf_update_history.push(psf_update);
-
-        image_estimate = next_image;
-        psf_estimate = next_psf;
-
-        if let Some(reason) = check_stop(
-            &criteria,
-            iteration + 1,
-            Some(combined_update),
-            &objective_history,
-        )? {
-            stop_reason = reason;
-            break;
+            let image_update = relative_change(&next_image, &estimate)?;
+            let psf_update = relative_change(&taps, &previous)?;
+            if config.collect_history {
+                let mut predicted = prediction(&operator, &next_image, &taps, normalize)?;
+                for (mean, &count) in predicted.iter_mut().zip(&observed) {
+                    *mean /= scale;
+                    if *mean == 0.0 {
+                        *mean = epsilon * f64::from(count);
+                    }
+                }
+                let objective = divergence(&observed, &predicted);
+                finite(&[objective])?;
+                report.record(objective, image_update, psf_update);
+            }
+            report.iterations = iteration;
+            estimate = next_image;
+            if config
+                .relative_update_tolerance
+                .is_some_and(|tolerance| image_update.max(psf_update) <= f64::from(tolerance))
+            {
+                report.stop_reason = StopReason::RelativeUpdate;
+                break;
+            }
         }
     }
-
-    let mut report = BlindReport {
-        iterations: objective_history.len(),
-        stop_reason,
-        objective_history,
-        image_update_history,
-        psf_update_history,
+    let kernel = Array2::from_shape_vec((psf.dims[1], psf.dims[2]), taps)
+        .map_err(|_| Error::DimensionMismatch)?;
+    let kernel = if kernel.dim() == (height, width) {
+        kernel
+    } else {
+        fit_to_dims(&kernel, (height, width))?
     };
-    if !config.collect_history {
-        report.objective_history.clear();
-        report.image_update_history.clear();
-        report.psf_update_history.clear();
+    let mut restored = operator.frame(estimate);
+    if scale != 1.0 {
+        for value in &mut restored {
+            *value = (f64::from(*value) / scale) as f32;
+        }
     }
-
     Ok(BlindOutput {
-        image: image_estimate,
-        psf: psf_estimate,
+        image: from_buffer(image, restored)?,
+        psf: Kernel2D::new(kernel)?,
         report,
     })
 }
 
-fn initialize_psf(
-    initial_psf: &Kernel2D,
-    image_dims: (usize, usize),
-    constraints: &[PsfConstraint],
-) -> Result<Kernel2D> {
-    let (image_h, image_w) = image_dims;
-    let (psf_h, psf_w) = initial_psf.dims();
-    if psf_h > image_h || psf_w > image_w {
-        return Err(Error::DimensionMismatch);
+/// Predict in sample units, correcting the rounding of unit-sum taps.
+fn prediction(
+    operator: &Convolution,
+    scene: &[f32],
+    taps: &[f32],
+    normalize: bool,
+) -> Result<Vec<f64>> {
+    // Even without an explicit projection, an initially unit-sum kernel
+    // can round down by half an ulp. A spurious gain above one would push
+    // a constant image at f32::MAX out of range.
+    let total = sum(taps);
+    let mass = if normalize || (total - 1.0).abs() <= 0.5 * f64::from(f32::EPSILON) {
+        total
+    } else {
+        1.0
+    };
+    let mut predicted = operator.apply_f64(scene);
+    finite(&predicted)?;
+    for value in &mut predicted {
+        *value = value.max(0.0) / mass;
     }
-
-    let mut psf = initial_psf.normalized()?;
-    psf = apply_constraints(&psf, constraints)?;
-    validate(&psf)?;
-    Ok(psf)
+    for index in operator.empty_rows(taps) {
+        predicted[index] = 0.0;
+    }
+    Ok(predicted)
 }
 
-fn multiplicative_ratio(
-    observed: &Array2<f32>,
-    predicted: &Array2<f32>,
-    epsilon: f32,
-) -> Result<Array2<f32>> {
-    if observed.dim() != predicted.dim() {
-        return Err(Error::DimensionMismatch);
+/// Floor each denominator relative to its own observation, as in known-PSF RL.
+fn ratios(
+    observed: &[f32],
+    operator: &Convolution,
+    scene: &[f32],
+    taps: &[f32],
+    normalize: bool,
+    epsilon: f64,
+) -> Result<Vec<f64>> {
+    let mut predicted = prediction(operator, scene, taps, normalize)?;
+    for (mean, &count) in predicted.iter_mut().zip(observed) {
+        let count = f64::from(count);
+        // Empty rows cannot contribute to any active tap. A large ratio
+        // there would leak into adjacent samples through FFT roundoff.
+        *mean = if *mean > 0.0 {
+            count / mean.max(epsilon * count)
+        } else {
+            0.0
+        };
     }
-    if !epsilon.is_finite() || epsilon <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
+    Ok(predicted)
+}
 
-    let (height, width) = observed.dim();
-    let mut ratio = Array2::zeros((height, width));
-    for y in 0..height {
-        for x in 0..width {
-            let denominator = predicted[[y, x]].max(epsilon);
-            let value = observed[[y, x]] / denominator;
-            if !value.is_finite() {
-                return Err(Error::NonFiniteInput);
+/// Multiply by the gain divided by exposure. An unobserved sample keeps its
+/// old value. Normalize PSF updates before narrowing even a single tap.
+fn update(
+    current: &[f32],
+    gain: &[f64],
+    exposure: &[f64],
+    ratios: &[f64],
+    normalize: bool,
+) -> Result<Vec<f32>> {
+    debug_assert_eq!(current.len(), gain.len());
+    debug_assert_eq!(current.len(), exposure.len());
+    finite(gain)?;
+    finite(exposure)?;
+    // The exposure-corrected gain is a weighted average of local ratios.
+    // Bound transform roundoff before it can overflow a bright sample.
+    let maximum = ratios.iter().copied().fold(0.0, f64::max);
+    let values = current
+        .iter()
+        .zip(gain)
+        .zip(exposure)
+        .map(|((&x, &g), &s)| {
+            if s > 0.0 {
+                f64::from(x) * (g / s).clamp(0.0, maximum)
+            } else {
+                f64::from(x)
             }
-            ratio[[y, x]] = value;
+        });
+    let mass = if normalize {
+        let total = compensated_sum(values.clone());
+        if !total.is_finite() || total <= 0.0 {
+            return Err(Error::InvalidPsf);
         }
-    }
-
-    Ok(ratio)
-}
-
-fn psf_update_correction(
-    ratio: &Array2<f32>,
-    image: &Array2<f32>,
-    psf_dims: (usize, usize),
-) -> Result<Array2<f32>> {
-    if ratio.dim() != image.dim() {
-        return Err(Error::DimensionMismatch);
-    }
-    finite_real_2d(ratio)?;
-    finite_real_2d(image)?;
-
-    let (psf_h, psf_w) = psf_dims;
-    if psf_h == 0 || psf_w == 0 {
-        return Err(Error::InvalidParameter);
-    }
-
-    let (height, width) = ratio.dim();
-    if psf_h > height || psf_w > width {
-        return Err(Error::DimensionMismatch);
-    }
-
-    let center_y = to_i64(psf_h / 2)?;
-    let center_x = to_i64(psf_w / 2)?;
-    let mut correction = Array2::zeros((psf_h, psf_w));
-    for ky in 0..psf_h {
-        let ky_i64 = to_i64(ky)?;
-        for kx in 0..psf_w {
-            let kx_i64 = to_i64(kx)?;
-            let mut acc = 0.0_f32;
-            for y in 0..height {
-                let y_i64 = to_i64(y)?;
-                let iy = wrap_index(y_i64 - ky_i64 + center_y, height)?;
-                for x in 0..width {
-                    let x_i64 = to_i64(x)?;
-                    let ix = wrap_index(x_i64 - kx_i64 + center_x, width)?;
-                    acc += ratio[[y, x]] * image[[iy, ix]];
-                }
-            }
-            if !acc.is_finite() {
-                return Err(Error::NonFiniteInput);
-            }
-            correction[[ky, kx]] = acc.max(0.0);
-        }
-    }
-
-    Ok(correction)
-}
-
-fn update_psf(current: &Kernel2D, correction: &Array2<f32>, epsilon: f32) -> Result<Kernel2D> {
-    if current.dims() != correction.dim() {
-        return Err(Error::DimensionMismatch);
-    }
-
-    let (height, width) = correction.dim();
-    let mut updated = Array2::zeros((height, width));
-    for y in 0..height {
-        for x in 0..width {
-            let value = current.as_array()[[y, x]] * correction[[y, x]];
-            if !value.is_finite() {
-                return Err(Error::NonFiniteInput);
-            }
-            updated[[y, x]] = value.max(0.0);
-        }
-    }
-
-    let sum = updated.sum();
-    if !sum.is_finite() {
-        return Err(Error::NonFiniteInput);
-    }
-    if sum <= epsilon {
-        return Ok(current.clone());
-    }
-
-    Kernel2D::new(updated)
-}
-
-fn elementwise_mul(lhs: &Array2<f32>, rhs: &Array2<f32>) -> Result<Array2<f32>> {
-    if lhs.dim() != rhs.dim() {
-        return Err(Error::DimensionMismatch);
-    }
-
-    let (height, width) = lhs.dim();
-    let mut output = Array2::zeros((height, width));
-    for y in 0..height {
-        for x in 0..width {
-            let value = lhs[[y, x]] * rhs[[y, x]];
-            if !value.is_finite() {
-                return Err(Error::NonFiniteInput);
-            }
-            output[[y, x]] = value;
-        }
-    }
-    Ok(output)
-}
-
-fn poisson_objective(observed: &Array2<f32>, predicted: &Array2<f32>, epsilon: f32) -> Result<f32> {
-    if observed.dim() != predicted.dim() {
-        return Err(Error::DimensionMismatch);
-    }
-    if !epsilon.is_finite() || epsilon <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-
-    let mut objective = 0.0_f32;
-    for ((y, x), value) in observed.indexed_iter() {
-        let pred = predicted[[y, x]].max(epsilon);
-        let term = pred - *value * pred.ln();
-        if !term.is_finite() {
-            return Err(Error::NonFiniteInput);
-        }
-        objective += term;
-    }
-    if !objective.is_finite() {
-        return Err(Error::NonFiniteInput);
-    }
-    Ok(objective)
-}
-
-fn relative_update_norm(next: &Array2<f32>, prev: &Array2<f32>) -> Result<f32> {
-    if next.dim() != prev.dim() {
-        return Err(Error::DimensionMismatch);
-    }
-
-    let mut num = 0.0_f32;
-    let mut den = 0.0_f32;
-    for ((y, x), value) in next.indexed_iter() {
-        let delta = *value - prev[[y, x]];
-        num += delta * delta;
-        den += prev[[y, x]] * prev[[y, x]];
-    }
-
-    let update = num.sqrt() / den.max(1e-12).sqrt();
-    if !update.is_finite() {
-        return Err(Error::NonFiniteInput);
-    }
-    Ok(update)
-}
-
-fn to_i64(value: usize) -> Result<i64> {
-    i64::try_from(value).map_err(|_| Error::DimensionMismatch)
-}
-
-fn wrap_index(value: i64, size: usize) -> Result<usize> {
-    let size_i64 = to_i64(size)?;
-    let wrapped = value.rem_euclid(size_i64);
-    usize::try_from(wrapped).map_err(|_| Error::DimensionMismatch)
-}
-
-pub(crate) fn validate_blind_poisson_em_config(config: &BlindPoissonEm) -> Result<()> {
-    if config.iterations == 0 {
-        return Err(Error::InvalidParameter);
-    }
-    if let Some(tol) = config.relative_update_tolerance
-        && (!tol.is_finite() || tol < 0.0)
-    {
-        return Err(Error::InvalidParameter);
-    }
-    if !config.filter_epsilon.is_finite() || config.filter_epsilon <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    if config.psf_constraints.is_empty() {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn validate_config(config: &BlindRichardsonLucy) -> Result<()> {
-    validate_blind_poisson_em_config(&BlindPoissonEm::from_richardson_lucy(config))
+        total
+    } else {
+        1.0
+    };
+    let next: Vec<_> = values.map(|v| (v / mass) as f32).collect();
+    finite(&next)?;
+    Ok(next)
 }

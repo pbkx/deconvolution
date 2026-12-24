@@ -257,7 +257,7 @@ impl Convolution {
     fn local_fallback(
         &self,
         input: &[impl Copy + Into<f64>],
-        weights: Option<&[f32]>,
+        weight_peak: Option<f64>,
     ) -> Option<&Self> {
         let Backend::Fft {
             samples,
@@ -270,7 +270,7 @@ impl Convolution {
         };
         let max = magnitude(input);
         // For the kernel adjoint the second operand is the residual plane.
-        let product = max * weights.map_or(*largest_tap, magnitude);
+        let product = max * weight_peak.unwrap_or(*largest_tap);
         if product == 0.0 || product >= f64::from(f32::MIN_POSITIVE) {
             return None;
         }
@@ -595,15 +595,70 @@ impl Convolution {
         }
     }
 
+    /// Sum each trailing frame-sized window of the extended grid in place.
+    fn frame_sums(&self, data: &mut [f64], dims: Dims) {
+        let mut stride = 1;
+        for axis in (0..3).rev() {
+            let block = dims[axis] * stride;
+            let window = self.output[axis] * stride;
+            if window > stride {
+                for line in data.chunks_exact_mut(block) {
+                    box_sums(line, window, stride);
+                }
+            }
+            stride = block;
+        }
+    }
+
+    /// Kernel transpose applied to a frame of ones for a nonnegative scene.
+    ///
+    /// Sum the translated windows directly. FFT roundoff in a dark window
+    /// would create a spurious divisor in a blind PSF update.
+    pub(crate) fn kernel_sensitivity(&self, image: &[f32]) -> Vec<f64> {
+        debug_assert_eq!(image.len(), self.input_len());
+        let len = self.kernel.iter().product();
+        if self.boundary == Some(Boundary::Periodic) {
+            return vec![super::ops::sum(image); len];
+        }
+        let dims = self.extended();
+        let mut work = self.workspace.borrow_mut();
+        let data = &mut work.fft.real;
+        self.extend(image, data, dims);
+        self.frame_sums(data, dims);
+        // Tap zero sees the last frame-sized window along each axis.
+        (0..len)
+            .map(|i| {
+                let [z, y, x] = unravel(i, self.kernel);
+                data[data.len() - 1 - ((z * dims[1] + y) * dims[2] + x)]
+            })
+            .collect()
+    }
+
+    /// Single-precision view for comparison with the forward operator.
+    #[cfg(test)]
+    fn kernel_adjoint(&self, image: &[f32], weights: &[f32]) -> Vec<f32> {
+        self.kernel_adjoint_f64(image, weights, |_| true)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect()
+    }
+
     /// Derivative of `<weights, A(kernel) image>` with respect to each kernel sample.
     ///
     /// This is the adjoint with the roles of image and kernel exchanged, which
-    /// blind solvers need for their PSF updates.
-    pub(crate) fn kernel_adjoint(&self, image: &[f32], weights: &[f32]) -> Vec<f32> {
+    /// blind solvers need for their PSF updates. Leave entries outside the
+    /// requested support at zero. A multiplicative step cannot revive them.
+    pub(crate) fn kernel_adjoint_f64(
+        &self,
+        image: &[f32],
+        weights: &[impl Copy + Into<f64> + Sync],
+        include: impl Fn(usize) -> bool + Sync,
+    ) -> Vec<f64> {
         debug_assert_eq!(image.len(), self.input_len());
         debug_assert_eq!(weights.len(), self.output_len());
-        if let Some(local) = self.local_fallback(image, Some(weights)) {
-            return local.kernel_adjoint(image, weights);
+        let weight_peak = magnitude(weights);
+        if let Some(local) = self.local_fallback(image, Some(weight_peak)) {
+            return local.kernel_adjoint_f64(image, weights, include);
         }
         let kernel_len = self.kernel[0] * self.kernel[1] * self.kernel[2];
         let mut output = vec![0.0; kernel_len];
@@ -625,6 +680,9 @@ impl Convolution {
                     1,
                     || (),
                     |(), index, value| {
+                        if !include(index) {
+                            return;
+                        }
                         let lag = unravel(kernel_len - 1 - index, kernel);
                         let mut sum = Accumulator::default();
                         for z in 0..depth {
@@ -636,11 +694,11 @@ impl Convolution {
                                     .iter()
                                     .zip(&source[start..start + width])
                                 {
-                                    sum.add(f64::from(w) * x);
+                                    sum.add(w.into() * x);
                                 }
                             }
                         }
-                        value[0] = sum.total() as f32;
+                        value[0] = sum.total();
                     },
                 );
             }
@@ -652,9 +710,9 @@ impl Convolution {
                 plan.forward(workspace);
                 multiply(plan, workspace, image_spectrum, true);
                 let circular = self.axes.each_ref().map(|axis| axis.circular);
-                let (x, y) = (magnitude(image), magnitude(weights));
+                let (x, y) = (magnitude(image), weight_peak);
                 if (extreme(image, x) || extreme(weights, y))
-                    && (0..kernel_len).any(|i| {
+                    && (0..kernel_len).filter(|&i| include(i)).any(|i| {
                         let p = lag_position(i, self.kernel, *grid, circular);
                         workspace.real[p].abs() < FAINT * x * y
                     })
@@ -665,9 +723,9 @@ impl Convolution {
                     refine_product(plan, workspace, &frame, &scene, true);
                 }
                 for (index, value) in output.iter_mut().enumerate() {
-                    if visible(index, self.kernel, self.output, self.boundary) {
+                    if include(index) && visible(index, self.kernel, self.output, self.boundary) {
                         let position = lag_position(index, self.kernel, *grid, circular);
-                        *value = workspace.real[position] as f32;
+                        *value = workspace.real[position];
                     }
                 }
             }
@@ -749,17 +807,7 @@ impl Convolution {
             let [z, y, x] = unravel(i, self.kernel);
             data[(z * dims[1] + y) * dims[2] + x] = f64::from(tap.abs());
         }
-        let mut stride = 1;
-        for axis in (0..3).rev() {
-            let block = dims[axis] * stride;
-            let window = self.output[axis] * stride;
-            if window > stride {
-                for line in data.chunks_exact_mut(block) {
-                    box_sums(line, window, stride);
-                }
-            }
-            stride = block;
-        }
+        self.frame_sums(data, dims);
         let mut columns = vec![T::default(); self.input_len()];
         self.fold(data, dims, &mut columns, cast);
         columns
@@ -1642,7 +1690,10 @@ mod tests {
         let residual = &image[..op.output_len()];
         assert!(op.local_fallback(&image, None).is_none());
         assert!(op.local_fallback(residual, None).is_none());
-        assert!(op.local_fallback(&image, Some(residual)).is_none());
+        assert!(
+            op.local_fallback(&image, Some(super::magnitude(residual)))
+                .is_none()
+        );
         let blurred = op.apply(&image);
         assert!((blurred[0] - taps[960]).abs() < 1e-16);
         assert!((blurred[1] - 1e-20).abs() < 1e-26);
@@ -1821,6 +1872,39 @@ mod tests {
                 (left - right).abs() <= 1e-5 * left.abs().max(1.0),
                 "{image:?} {kernel:?} {boundary:?}: {left} vs {right}"
             );
+        });
+    }
+
+    #[test]
+    fn restricted_kernel_adjoint_preserves_every_active_entry() {
+        for_each_operator(|op, _, image, kernel, boundary| {
+            let scene = samples(op.input_len(), 1);
+            let frame = samples(op.output_len(), 2);
+            let full = op.kernel_adjoint_f64(&scene, &frame, |_| true);
+            let restricted = op.kernel_adjoint_f64(&scene, &frame, |i| i % 3 == 0);
+            for (i, (&actual, &expected)) in restricted.iter().zip(&full).enumerate() {
+                assert_eq!(
+                    actual,
+                    if i % 3 == 0 { expected } else { 0. },
+                    "{image:?} {kernel:?} {boundary:?} tap {i}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn kernel_sensitivity_matches_the_transpose_on_every_boundary() {
+        for_each_operator(|op, _, image, kernel, boundary| {
+            let scene = samples(op.input_len(), 1);
+            let exact = op.kernel_adjoint_f64(&scene, &vec![1.; op.output_len()], |_| true);
+            let sums = op.kernel_sensitivity(&scene);
+            assert_eq!(sums.len(), exact.len());
+            for (&value, &weight) in sums.iter().zip(&exact) {
+                assert!(
+                    (value - weight).abs() < 1e-12 * weight.max(1.0),
+                    "{image:?} {kernel:?} {boundary:?}: {value} vs {weight}"
+                );
+            }
         });
     }
 
