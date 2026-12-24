@@ -1,65 +1,81 @@
-//! Noise-to-signal estimation helpers.
+//! Noise estimates for a single image with an unknown blur.
 //!
-//! Use [`estimate_nsr`] to compute a scalar NSR for Wiener filtering when a
-//! separate noise model is not available.
+//! [`estimate_noise_sigma`] measures white noise in sample units.
+//! [`estimate_nsr`] estimates the noise-to-signal power ratio.
 
 use ndarray::Array2;
-use ndarray::array;
 
-use crate::preprocess::padding::convolve_same_2d;
-use crate::{Boundary, Error, Result};
+use crate::core::noise::additive_sigma;
+use crate::core::ops::sum;
+use crate::core::validate::to_buffer;
+use crate::{Error, Result};
 
-/// Estimate a scalar noise-to-signal ratio from an `(height, width)` image.
+/// Estimate the standard deviation of additive white noise in an image.
 ///
-/// The estimate treats a reflected-boundary 3x3 mean filter as the signal and
-/// uses the residual as noise. The returned ratio is always positive.
+/// The estimate uses the median absolute diagonal Haar detail over all
+/// overlapping `2 × 2` blocks, scaled for Gaussian noise. When quantization
+/// leaves at least a quarter of details at zero, the estimate uses the median of
+/// local detail powers if there are at least nine tiles. Very sparse noise
+/// can still give zero. Fine textures can raise the estimate.
+///
+/// The result is in sample units. A nonempty image with fewer than two rows
+/// or columns returns zero.
+///
+/// # Examples
+///
+/// ```
+/// use deconvolution::preprocess::estimate_noise_sigma;
+/// use ndarray::array;
+///
+/// let flat = array![[0.5, 0.5], [0.5, 0.5]];
+/// assert_eq!(estimate_noise_sigma(&flat)?, 0.0);
+/// # Ok::<(), deconvolution::Error>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns an error when `input` is empty, contains non-finite values,
-/// convolution fails, or the estimated powers are non-finite.
-pub fn estimate_nsr(input: &Array2<f32>) -> Result<f32> {
-    validate_input(input)?;
-
-    let lowpass_kernel = array![
-        [1.0_f32 / 9.0_f32, 1.0_f32 / 9.0_f32, 1.0_f32 / 9.0_f32],
-        [1.0_f32 / 9.0_f32, 1.0_f32 / 9.0_f32, 1.0_f32 / 9.0_f32],
-        [1.0_f32 / 9.0_f32, 1.0_f32 / 9.0_f32, 1.0_f32 / 9.0_f32]
-    ];
-    let signal = convolve_same_2d(input, &lowpass_kernel, Boundary::Reflect)?;
-
-    let mut noise_power = 0.0_f32;
-    let mut signal_power = 0.0_f32;
-    let count = input.len() as f32;
-
-    for ((y, x), value) in input.indexed_iter() {
-        let signal_value = signal[[y, x]];
-        let noise = *value - signal_value;
-        noise_power += noise * noise;
-        signal_power += signal_value * signal_value;
-    }
-
-    let noise_power = noise_power / count;
-    let signal_power = signal_power / count;
-    if !noise_power.is_finite() || !signal_power.is_finite() {
+/// Returns [`Error::EmptyImage`] for an empty array and [`Error::NonFiniteInput`]
+/// for non-finite samples or an estimate that exceeds the finite `f32` range.
+/// An image too large for the working buffers returns [`Error::InvalidParameter`].
+pub fn estimate_noise_sigma(input: &Array2<f32>) -> Result<f32> {
+    let (values, dims) = to_buffer(input)?;
+    let sigma = additive_sigma(&values, dims) as f32;
+    if !sigma.is_finite() {
         return Err(Error::NonFiniteInput);
     }
-
-    let floor = f32::EPSILON;
-    let ratio = (noise_power.max(floor)) / signal_power.max(floor);
-    if !ratio.is_finite() || ratio <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-
-    Ok(ratio)
+    Ok(sigma)
 }
 
-fn validate_input(input: &Array2<f32>) -> Result<()> {
-    if input.is_empty() {
-        return Err(Error::EmptyImage);
+/// Estimate a scalar noise-to-signal power ratio for Wiener filtering.
+///
+/// Noise power is the squared estimate from [`estimate_noise_sigma`]. Signal
+/// power is the variance around the image mean less the noise power, with a
+/// lower bound of 10% of the observed variance. This limits the effect of
+/// overestimating noise in textured images. The ratio is at least
+/// [`f32::EPSILON`], which is also returned for constant images.
+///
+/// [`Wiener::nsr`](crate::Wiener::nsr) applies the ratio to the nonzero
+/// frequencies, leaving the mean unregularized.
+///
+/// # Errors
+///
+/// Returns [`Error::EmptyImage`] for an empty array or [`Error::NonFiniteInput`]
+/// for non-finite samples. An image too large for the working buffers returns
+/// [`Error::InvalidParameter`].
+pub fn estimate_nsr(input: &Array2<f32>) -> Result<f32> {
+    let (values, dims) = to_buffer(input)?;
+    // The ratio can be representable even if sigma exceeds the sample range.
+    let noise = additive_sigma(&values, dims).powi(2);
+    if noise == 0.0 {
+        return Ok(f32::EPSILON);
     }
-    if input.iter().any(|value| !value.is_finite()) {
-        return Err(Error::NonFiniteInput);
-    }
-    Ok(())
+    let count = values.len() as f64;
+    let mean = sum(&values) / count;
+    let variance = values
+        .iter()
+        .map(|&value| (f64::from(value) - mean).powi(2))
+        .sum::<f64>()
+        / count;
+    let signal = (variance - noise).max(0.1 * variance);
+    Ok((noise / signal).max(f64::from(f32::EPSILON)) as f32)
 }

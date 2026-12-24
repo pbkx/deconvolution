@@ -25,8 +25,8 @@
 //!   [`Transfer3D`], and [`psf::Blur2D`]/[`psf::Blur3D`].
 //! - **PSF tools**: Gaussian, motion, defocus, microscopy models, support
 //!   utilities, and PSF/OTF conversion.
-//! - **Preprocessing**: Edge tapering, apodization, range normalization, and NSR
-//!   estimation.
+//! - **Preprocessing**: Edge tapering, apodization, range normalization, and
+//!   estimation of noise levels and noise-to-signal ratios.
 //! - **Simulation**: Deterministic blur, noise, and synthetic fixture generation.
 //! - **ndarray support**: 2D image arrays and 3D volume workflows.
 //! - **Feature flags**: `rayon` by default; optional `f16` support.
@@ -244,6 +244,7 @@
 //! - [`preprocess::apodize()`]
 //! - [`preprocess::apodize::window_edges`]
 //! - [`preprocess::edgetaper()`]
+//! - [`preprocess::estimate_noise_sigma`]
 //! - [`preprocess::estimate_nsr`]
 //! - [`preprocess::normalize_range`]
 //!
@@ -310,6 +311,9 @@ mod algorithms;
 #[allow(dead_code)]
 mod core;
 mod legacy;
+// Solver families will adopt the common setup as they move off the legacy core.
+#[allow(dead_code)]
+mod solvers;
 
 pub mod blind;
 pub mod error;

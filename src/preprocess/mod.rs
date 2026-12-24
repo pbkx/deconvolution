@@ -1,7 +1,8 @@
 //! Image preprocessing helpers used before restoration.
 //!
-//! Use [`normalize_range`] to map image values into a solver-friendly range,
-//! [`edgetaper()`] to reduce boundary ringing, and [`estimate_nsr`] to estimate
+//! Use [`normalize_range`] to rescale the input and [`edgetaper()`] to reduce
+//! boundary ringing. [`estimate_noise_sigma`] measures noise in image sample
+//! units, while [`estimate_nsr`] uses that measurement to estimate
 //! a scalar noise-to-signal ratio.
 
 pub mod apodize;
@@ -13,6 +14,6 @@ mod padding;
 
 pub use apodize::apodize;
 pub use edgetaper::edgetaper;
-pub use estimate::estimate_nsr;
+pub use estimate::{estimate_noise_sigma, estimate_nsr};
 pub use normalize::normalize_range;
 pub(crate) use normalize::normalize_range_3d;

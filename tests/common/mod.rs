@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod scenes;
+
 use image::{GrayImage, Luma};
 use ndarray::{Array2, Array3};
 

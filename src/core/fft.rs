@@ -213,7 +213,8 @@ pub(crate) fn fft_inverse_real<D: Dimension>(input: &Array<Complex32, D>) -> Res
 }
 
 /// Complex transform over all axes, leaving the buffer in its input layout.
-fn fft_natural(data: &mut Vec<Complex64>, dims: Dims, inverse: bool) {
+pub(super) fn fft_natural(data: &mut Vec<Complex64>, dims: Dims, inverse: bool) {
+    debug_assert_eq!(data.len(), dims.iter().product::<usize>());
     let mut planner = FftPlanner::<f64>::new();
     let mut scratch = vec![ZERO; data.len()];
     // Transforming the last axis and then rotating it to the front visits every

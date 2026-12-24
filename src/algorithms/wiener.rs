@@ -52,7 +52,10 @@ impl Wiener {
         Self::default()
     }
 
-    /// Set the scalar noise-to-signal ratio.
+    /// Set the scalar noise-to-signal power ratio for fluctuations about the mean.
+    ///
+    /// The zero-frequency component of the working grid is left unregularized.
+    /// With a unit-sum PSF and no padding this preserves the image mean.
     pub fn nsr(mut self, value: f32) -> Self {
         self.nsr = value;
         self
@@ -378,7 +381,7 @@ pub fn unsupervised_wiener_with(
     for iteration in 0..config.max_iterations {
         iterations = iteration + 1;
         let iteration_config = unsupervised_iteration_config(config, nsr, true);
-        let correlation = resolve_correlation_form(&iteration_config, fft_dims)?;
+        let correlation = CorrelationForm::TotalPowerNsr(nsr);
         let (_, stats) = restore_color(
             planar.color(),
             AlphaData {
@@ -470,7 +473,7 @@ pub(crate) fn unsupervised_wiener_array2_with(
     for iteration in 0..config.max_iterations {
         iterations = iteration + 1;
         let iteration_config = unsupervised_iteration_config(config, nsr, true);
-        let correlation = resolve_correlation_form(&iteration_config, fft_dims)?;
+        let correlation = CorrelationForm::TotalPowerNsr(nsr);
         let (_, stats) = restore_color(
             planar.color(),
             AlphaData {
@@ -536,7 +539,11 @@ pub(crate) fn unsupervised_wiener_array2_with(
 
 #[derive(Debug, Clone, Copy)]
 enum CorrelationForm<'a> {
+    /// Regularize deviations from the mean in the restored image.
     ScalarNsr(f32),
+    /// The unsupervised iteration estimates a ratio of total powers. Include
+    /// DC in those statistics until the final restoration pass.
+    TotalPowerNsr(f32),
     Ratio {
         noise: &'a Array2<Complex32>,
         image: &'a Array2<Complex32>,
@@ -819,7 +826,8 @@ fn apply_wiener(
     for ((y, x), value) in spectrum.indexed_iter_mut() {
         let h = blur_transfer[[y, x]];
         let ratio = match correlation {
-            CorrelationForm::ScalarNsr(nsr) => nsr,
+            CorrelationForm::ScalarNsr(_) if (y, x) == (0, 0) => 0.0,
+            CorrelationForm::ScalarNsr(nsr) | CorrelationForm::TotalPowerNsr(nsr) => nsr,
             CorrelationForm::Ratio { noise, image } => {
                 let sn = noise[[y, x]].norm();
                 let sf = image[[y, x]].norm().max(1e-8);
@@ -883,7 +891,8 @@ fn apply_wiener_3d(
 
     for ((z, y, x), value) in spectrum.indexed_iter_mut() {
         let h = blur_transfer[[z, y, x]];
-        let denom = (h.norm_sqr() + nsr).max(1e-8);
+        let ratio = if (z, y, x) == (0, 0, 0) { 0.0 } else { nsr };
+        let denom = (h.norm_sqr() + ratio).max(1e-8);
         let filter = h.conj() / denom;
         let observed = *value;
         let restored = filter * observed;

@@ -329,6 +329,7 @@ Preprocessing utilities help reduce ringing and prepare numerical inputs.
 - `preprocess::apodize`
 - `preprocess::apodize::window_edges`
 - `preprocess::edgetaper`
+- `preprocess::estimate_noise_sigma`
 - `preprocess::estimate_nsr`
 - `preprocess::normalize_range`
 
