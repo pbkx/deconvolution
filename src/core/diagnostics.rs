@@ -66,6 +66,7 @@ pub(crate) fn merge_reports(reports: &[SolveReport]) -> SolveReport {
         StopReason::Divergence,
         StopReason::MaxIterations,
         StopReason::ObjectivePlateau,
+        StopReason::NoiseLevel,
     ]
     .into_iter()
     .find(|reason| reports.iter().any(|report| report.stop_reason == *reason))

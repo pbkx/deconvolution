@@ -1,6 +1,6 @@
 //! PSF validation and starting estimates shared by the solvers.
 
-use ndarray::{Array, Dimension};
+use ndarray::{Array, ArrayView3, Axis, Dimension, Slice};
 
 use crate::core::channels::Channel;
 use crate::core::conv::Convolution;
@@ -224,6 +224,35 @@ impl UnitPsf {
         Ok(Self { values, dims })
     }
 
+    /// Discard outer zero planes before allocating an estimated scene. Keep
+    /// the displacement of every nonzero tap relative to the discrete origin.
+    pub(crate) fn trim_padding(&mut self) -> Result<()> {
+        let mut view = ArrayView3::from_shape(self.dims, &self.values)
+            .map_err(|_| Error::DimensionMismatch)?;
+        for axis in [Axis(0), Axis(1), Axis(2)] {
+            let size = view.len_of(axis);
+            let center = size / 2;
+            let nonzero = |plane: ndarray::ArrayView2<'_, f32>| plane.iter().any(|&v| v != 0.0);
+            let first = view
+                .axis_iter(axis)
+                .position(nonzero)
+                .ok_or(Error::InvalidPsf)?;
+            let last = view
+                .axis_iter(axis)
+                .rposition(nonzero)
+                .ok_or(Error::InvalidPsf)?;
+            // A lag of -k needs at least 2k samples, +k needs 2k + 1.
+            let len = (2 * center.saturating_sub(first)).max(2 * last.saturating_sub(center) + 1);
+            let start = center - len / 2;
+            view.slice_axis_inplace(axis, Slice::from(start..start + len));
+        }
+        if view.len() != self.values.len() {
+            self.dims.copy_from_slice(view.shape());
+            self.values = view.iter().copied().collect();
+        }
+        Ok(())
+    }
+
     /// Build the convolution operator for a frame and boundary rule.
     pub(crate) fn operator(&self, image: Dims, boundary: Option<Boundary>) -> Result<Convolution> {
         Convolution::new(&self.values, self.dims, image, boundary)
@@ -285,19 +314,20 @@ pub(crate) fn normalization_divisor(values: &[f32]) -> Result<f64> {
 pub(crate) fn backprojection(
     signal: &[f32],
     operator: &Convolution,
-    sensitivity: &[f32],
+    sensitivity: &[impl Copy + Into<f64>],
 ) -> Vec<f32> {
     debug_assert_eq!(sensitivity.len(), operator.input_len());
     // With a nonnegative PSF this quotient is a weighted mean of the
-    // observations. Bound any roundoff in the single-precision weights.
+    // observations. Bound roundoff before narrowing the quotient.
     let maximum = f64::from(peak(signal));
     operator
         .backproject(signal, sensitivity)
         .into_iter()
         .zip(sensitivity)
         .map(|(back, &weight)| {
+            let weight = weight.into();
             if weight > 0.0 && back > 0.0 {
-                ((back / f64::from(weight)).min(maximum) as f32).max(f32::from_bits(1))
+                ((back / weight).min(maximum) as f32).max(f32::from_bits(1))
             } else {
                 0.0
             }
@@ -338,13 +368,13 @@ pub(crate) fn smooth_start(observed: &[f32], operator: &Convolution) -> Vec<f32>
 pub(crate) fn positive_start(
     signal: &[f32],
     operator: &Convolution,
-    sensitivity: &[f32],
+    sensitivity: &[impl Copy + Into<f64>],
 ) -> Vec<f32> {
     let back = backprojection(signal, operator, sensitivity);
     let mut start = back.clone();
     operator.insert_frame(signal, &mut start);
     for ((value, projected), &weight) in start.iter_mut().zip(back).zip(sensitivity) {
-        if weight <= 0.0 {
+        if weight.into() <= 0.0 {
             *value = 0.0;
             continue;
         }
@@ -468,7 +498,7 @@ mod tests {
     fn starting_estimates_divide_by_exposure_before_narrowing() {
         let psf = UnitPsf::nonnegative(&array![[0.5, 0.25, 0.25]]).unwrap();
         let operator = psf.operator([1, 1, 4], Some(Boundary::Replicate)).unwrap();
-        let sensitivity = operator.adjoint(&[1.; 4]);
+        let sensitivity = operator.adjoint_f64(&[1.; 4]);
         for value in [f32::from_bits(1), 2.0, f32::MAX] {
             let observed = [value; 4];
             assert_eq!(smooth_start(&observed, &operator), observed);

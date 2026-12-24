@@ -1,6 +1,9 @@
+//! Image-facing algorithms and array entry points for known PSFs.
+
 mod constrained;
 mod inverse;
 mod iterative;
+mod known_psf;
 mod krylov;
 mod mle;
 mod proximal;
@@ -27,18 +30,37 @@ pub use krylov::{
 };
 pub(crate) use krylov::{cgls_array2_with, hybr_array2_with, mrnsd_array2_with, wpl_array2_with};
 pub use mle::{Cmle, Gmle, Qmle, cmle, cmle_with, gmle, gmle_with, qmle, qmle_with};
-pub(crate) use mle::{cmle_array3_with, gmle_array3_with, qmle_array3_with};
 pub use proximal::{Fista, Ista, SparseBasis, fista, fista_with, ista, ista_with};
 pub(crate) use proximal::{fista_array2_with, ista_array2_with};
 pub use rl::{
     RichardsonLucy, RichardsonLucyTv, damped_richardson_lucy, damped_richardson_lucy_with,
     richardson_lucy, richardson_lucy_tv, richardson_lucy_tv_with, richardson_lucy_with,
 };
-pub(crate) use rl::{
-    richardson_lucy_array2_with, richardson_lucy_array3_with, richardson_lucy_tv_array2_with,
-    richardson_lucy_tv_array3_with,
-};
 pub use wiener::{
     UnsupervisedWiener, Wiener, unsupervised_wiener, unsupervised_wiener_with, wiener, wiener_with,
 };
 pub(crate) use wiener::{unsupervised_wiener_array2_with, wiener_array2_with, wiener_array3_with};
+
+/// Array entry points for `nd` until it calls `known_psf::run_array` itself.
+macro_rules! array_entry_points {
+    ($($name:ident: $array:ident, $kernel:ident, $config:ident;)*) => {$(
+        /// Restore a single array with the configuration for this method.
+        pub(crate) fn $name(
+            image: &ndarray::$array<f32>,
+            psf: &crate::$kernel,
+            config: &$config,
+        ) -> crate::Result<(ndarray::$array<f32>, crate::SolveReport)> {
+            known_psf::run_array(image, psf.as_array(), config)
+        }
+    )*};
+}
+
+array_entry_points! {
+    richardson_lucy_array2_with: Array2, Kernel2D, RichardsonLucy;
+    richardson_lucy_array3_with: Array3, Kernel3D, RichardsonLucy;
+    richardson_lucy_tv_array2_with: Array2, Kernel2D, RichardsonLucyTv;
+    richardson_lucy_tv_array3_with: Array3, Kernel3D, RichardsonLucyTv;
+    cmle_array3_with: Array3, Kernel3D, Cmle;
+    gmle_array3_with: Array3, Kernel3D, Gmle;
+    qmle_array3_with: Array3, Kernel3D, Qmle;
+}

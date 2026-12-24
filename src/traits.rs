@@ -61,3 +61,19 @@ pub enum RangePolicy {
     /// Do not clamp output samples.
     Unbounded,
 }
+
+/// Starting estimate for multiplicative Poisson solvers.
+///
+/// The choices below use the nonnegative signal after background subtraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialEstimate {
+    /// Correlate the signal with the PSF and divide by the local exposure.
+    ///
+    /// This default lets a dark sample recover light spread into its neighbors.
+    Backprojection,
+    /// Start with the observed signal, keeping a positive fraction of the
+    /// backprojection wherever it suggests light could have originated.
+    Observed,
+    /// Use the mean of the signal throughout the scene.
+    Flat,
+}

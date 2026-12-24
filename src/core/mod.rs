@@ -12,6 +12,7 @@ pub(crate) mod grid;
 pub(crate) mod noise;
 pub(crate) mod ops;
 pub(crate) mod parallel;
+pub(crate) mod penalty;
 pub(crate) mod spectral_model;
 pub(crate) mod stopping;
 pub(crate) mod validate;

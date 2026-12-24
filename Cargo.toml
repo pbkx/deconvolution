@@ -51,3 +51,7 @@ harness = false
 [[bench]]
 name = "volume"
 harness = false
+
+# Solver tests take minutes without optimization.
+[profile.test]
+opt-level = 1

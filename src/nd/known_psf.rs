@@ -1,7 +1,10 @@
 //! Known-PSF `ndarray` deconvolution wrappers.
 //!
 //! Inputs use `(height, width)` order. The `f16` feature enables half-precision
-//! sample inputs, but computation still runs through `f32`.
+//! sample inputs. The solvers accept the converted samples as `f32`.
+//!
+//! Both Richardson-Lucy variants require a nonnegative PSF and treat
+//! negative observations as zero.
 
 use ndarray::Array2;
 

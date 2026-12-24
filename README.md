@@ -185,7 +185,17 @@ Custom configs: Use `_with` variants.
 
 #### Richardson-Lucy and regularized RL
 
-Poisson-style multiplicative restoration.
+Richardson-Lucy starts with an exposure-corrected backprojection and
+estimates the light outside the frame. Set `boundary` to match a known
+surround, such as `Boundary::Zero` for a black background or
+`Boundary::Periodic` for the default simulated blur. Use `initial_estimate`
+to choose a different starting point.
+
+The default stops at the estimated noise level or after 100 iterations.
+Setting `iterations(n)` disables automatic noise stopping. Use `background`
+for a known additive signal and `readout_noise` for readout variance.
+The known-PSF Poisson solvers require nonnegative PSFs and treat negative
+observations as zero.
 
 - `richardson_lucy`
 - `damped_richardson_lucy`
@@ -255,11 +265,16 @@ Configuration types:
 
 #### Maximum-likelihood family
 
-Microscopy-oriented MLE-style restoration.
+These solvers share the Richardson-Lucy observation model. An explicit
+`snr` sets the peak signal-to-noise ratio.
 
-- `cmle`
-- `gmle`
-- `qmle`
+- `cmle` runs classical expectation maximization.
+- `gmle` penalizes Good's roughness. It defaults to 20 iterations for images
+  and 100 for volumes, without a noise stop.
+- `qmle` accelerates the classical updates using Biggs-Andrews extrapolation.
+
+For `cmle` and `qmle`, setting both `snr` and `iterations` uses the count as an
+upper limit. An explicit relative update tolerance can stop any solver early.
 
 Configuration types:
 

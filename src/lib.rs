@@ -152,8 +152,12 @@
 //! - [`spectral::wiener`]
 //! - [`spectral::unsupervised_wiener`]
 //!
-//! Richardson-Lucy and iterative restoration:
-//! Poisson-style and residual-update restoration.
+//! Richardson-Lucy and iterative restoration
+//!
+//! [`RichardsonLucy`] starts with an exposure-corrected backprojection.
+//! It estimates light outside the frame unless a [`Boundary`] is supplied.
+//! Use [`InitialEstimate`] to choose a different start. Known-PSF Poisson
+//! solvers require a nonnegative PSF and treat negative observations as zero.
 //!
 //! - [`iterative::richardson_lucy`]
 //! - [`iterative::damped_richardson_lucy`]
@@ -345,4 +349,4 @@ pub use crate::iterative::{RichardsonLucy, richardson_lucy};
 pub use crate::otf::{Transfer2D, Transfer3D};
 pub use crate::psf::{Kernel2D, Kernel3D};
 pub use crate::spectral::{Wiener, wiener};
-pub use crate::traits::{Boundary, ChannelMode, Padding, RangePolicy};
+pub use crate::traits::{Boundary, ChannelMode, InitialEstimate, Padding, RangePolicy};

@@ -15,6 +15,9 @@ pub enum StopReason {
     ObjectivePlateau,
     /// The objective increased enough to trigger divergence detection.
     Divergence,
+    /// The mean squared residual reached the noise target. The starting
+    /// estimate can already satisfy this condition.
+    NoiseLevel,
 }
 
 /// Iteration limits shared by the solvers.

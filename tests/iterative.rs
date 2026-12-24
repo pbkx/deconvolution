@@ -1,3 +1,4 @@
+use deconvolution::Boundary;
 use deconvolution::iterative::{
     Ictm, Landweber, RichardsonLucy, RichardsonLucyTv, TikhonovMiller, VanCittert,
     damped_richardson_lucy_with, ictm, ictm_with, landweber, landweber_with, richardson_lucy,
@@ -1131,26 +1132,30 @@ fn cmle_gmle_qmle_improve_on_microscopy_like_fixture() {
 
 #[test]
 fn gmle_is_not_worse_than_cmle_on_high_noise_fixture() {
-    let sharp = checkerboard_2d((64, 64), 4, 0.0, 1.0).unwrap();
+    let sharp = gaussian_blob_2d((64, 64), 4.0).unwrap();
     let psf = gaussian2d((11, 11), 1.8).unwrap();
     let blurred = blur(&sharp, &psf).unwrap();
-    let degraded = add_poisson_noise(&blurred, 7.0, 8399).unwrap();
+    let peak_photons = 7.0_f32;
+    let snr = peak_photons.sqrt();
+    let degraded = add_poisson_noise(&blurred, peak_photons, 8399).unwrap();
     let degraded_image = DynamicImage::ImageLuma8(array_to_gray(&degraded).unwrap());
 
     let (cmle_restored, _) = cmle_with(
         &degraded_image,
         &psf,
-        &Cmle::new().iterations(24).snr(8.0).acuity(1.15),
+        &Cmle::new()
+            .iterations(24)
+            .snr(snr)
+            .boundary(Boundary::Periodic),
     )
     .unwrap();
     let (gmle_restored, _) = gmle_with(
         &degraded_image,
         &psf,
         &Gmle::new()
-            .iterations(16)
-            .snr(8.0)
-            .acuity(0.8)
-            .roughness(1.4),
+            .iterations(24)
+            .snr(snr)
+            .boundary(Boundary::Periodic),
     )
     .unwrap();
 

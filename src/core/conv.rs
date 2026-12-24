@@ -254,7 +254,11 @@ impl Convolution {
 
     /// Keep the FFT at any contrast. Use local sums only when even the largest
     /// product is subnormal in the output precision and roundoff can break a tie.
-    fn local_fallback(&self, input: &[f32], weights: Option<&[f32]>) -> Option<&Self> {
+    fn local_fallback(
+        &self,
+        input: &[impl Copy + Into<f64>],
+        weights: Option<&[f32]>,
+    ) -> Option<&Self> {
         let Backend::Fft {
             samples,
             largest_tap,
@@ -285,6 +289,24 @@ impl Convolution {
                 .map(Box::new)
             })
             .as_deref()
+    }
+
+    /// Frame samples with zero exposure under a nonnegative, nonzero PSF.
+    ///
+    /// Only zero extension can remove every tap of a row. Reversing the
+    /// spatial axes on both sides of a zero-extended convolution gives its
+    /// transpose, so the row sums are the column sums in reverse order.
+    pub(crate) fn unreachable_rows(&self, sensitivity: &[f64]) -> Vec<usize> {
+        if self.boundary != Some(Boundary::Zero) {
+            return Vec::new();
+        }
+        debug_assert_eq!(self.output_len(), sensitivity.len());
+        sensitivity
+            .iter()
+            .rev()
+            .enumerate()
+            .filter_map(|(i, &s)| (s == 0.0).then_some(i))
+            .collect()
     }
 
     /// Size of the scene that solvers estimate.
@@ -404,18 +426,26 @@ impl Convolution {
     /// Transpose for division by a nonnegative blur's column sums.
     /// Very weakly exposed border pixels amplify FFT roundoff on division.
     /// Refine just those entries that would lose the extra precision of f64.
-    pub(crate) fn backproject(&self, input: &[f32], exposure: &[f32]) -> Vec<f64> {
-        let mut back = self.adjoint_f64(input);
+    /// Update ratios can exceed the sample range even when the corrected
+    /// estimate fits. Accept those ratios without rounding them to samples.
+    pub(crate) fn backproject(
+        &self,
+        input: &[impl Copy + Into<f64> + PartialEq + Sync],
+        exposure: &[impl Copy + Into<f64>],
+    ) -> Vec<f64> {
+        debug_assert_eq!(exposure.len(), self.input_len());
+        let mut back = self.adjoint_with(input, |value| value);
         let Backend::Fft { samples, .. } = &self.backend else {
             return back;
         };
         if self.boundary == Some(Boundary::Periodic) || input.iter().all(|&v| v == input[0]) {
             return back;
         }
-        let peak = f64::from(super::ops::peak(exposure));
+        let peak = magnitude(exposure);
         let limit = peak * f64::EPSILON / f64::from(f32::EPSILON);
         for (index, (&weight, value)) in exposure.iter().zip(&mut back).enumerate() {
-            if weight > 0.0 && f64::from(weight) < limit {
+            let weight = weight.into();
+            if weight > 0.0 && weight < limit {
                 *value = self.column_dot(index, samples, input);
             }
         }
@@ -433,7 +463,7 @@ impl Convolution {
     }
 
     /// Dot one column of a non-circular operator with a frame.
-    fn column_dot(&self, index: usize, taps: &[f32], input: &[f32]) -> f64 {
+    fn column_dot(&self, index: usize, taps: &[f32], input: &[impl Copy + Into<f64>]) -> f64 {
         let [z, y, x] = unravel(index, self.input);
         let [_, height, width] = self.output;
         let [_, kh, kw] = self.kernel;
@@ -443,7 +473,7 @@ impl Convolution {
                 for (kx, ix) in self.contributors(2, x) {
                     let tap = taps[(kz * kh + ky) * kw + kx];
                     let value = input[(iz * height + iy) * width + ix];
-                    sum.add(f64::from(tap) * f64::from(value));
+                    sum.add(f64::from(tap) * value.into());
                 }
             }
         }
@@ -453,7 +483,7 @@ impl Convolution {
     /// Round each transpose sample once, after folding repeated coordinates.
     fn adjoint_with<T: Default + Clone + Send>(
         &self,
-        input: &[f32],
+        input: &[impl Copy + Into<f64> + PartialEq + Sync],
         cast: impl Fn(f64) -> T + Sync + Send,
     ) -> Vec<T> {
         debug_assert_eq!(input.len(), self.output_len());
@@ -467,7 +497,7 @@ impl Convolution {
             && input.iter().all(|&v| v == input[0])
             && samples.iter().all(|&v| v >= 0.0)
         {
-            let level = f64::from(input[0]);
+            let level = input[0].into();
             return self.absolute_column_sums(samples, |weight| cast(level * weight));
         }
         let mut work = self.workspace.borrow_mut();
@@ -492,7 +522,12 @@ impl Convolution {
     }
 
     /// Convolve an extended grid or correlate an embedded frame on the FFT.
-    fn filter_grid(&self, input: &[f32], work: &mut FftWorkspace, adjoint: bool) {
+    fn filter_grid(
+        &self,
+        input: &[impl Copy + Into<f64> + Sync],
+        work: &mut FftWorkspace,
+        adjoint: bool,
+    ) {
         let Backend::Fft {
             plan,
             grid,
@@ -711,7 +746,7 @@ impl Convolution {
     }
 
     /// Fill `target` with the boundary-extended image and zeros elsewhere.
-    fn extend(&self, input: &[f32], target: &mut Vec<f64>, dims: Dims) {
+    fn extend(&self, input: &[impl Copy + Into<f64> + Sync], target: &mut Vec<f64>, dims: Dims) {
         target.resize(dims[0] * dims[1] * dims[2], 0.0);
         let [_, height, width] = self.input;
         let [za, ya, xa] = &self.axes;
@@ -729,12 +764,12 @@ impl Convolution {
                 }
                 let line = &input[(source_z * height + source_y) * width..][..width];
                 for (dest, &sample) in row[xa.before..xa.before + width].iter_mut().zip(line) {
-                    *dest = f64::from(sample);
+                    *dest = sample.into();
                 }
                 for x in xa.border(width) {
                     row[x] = match xa.source[x] {
                         OUTSIDE => 0.0,
-                        source => f64::from(line[source]),
+                        source => line[source].into(),
                     };
                 }
                 row[xa.source.len()..].fill(0.0);
@@ -799,12 +834,12 @@ impl Convolution {
     }
 
     /// Transpose of [`Self::crop`].
-    fn embed(&self, input: &[f32], target: &mut Vec<f64>, dims: Dims) {
+    fn embed(&self, input: &[impl Copy + Into<f64> + Sync], target: &mut Vec<f64>, dims: Dims) {
         target.clear();
         target.resize(dims[0] * dims[1] * dims[2], 0.0);
         for (line, range) in input.chunks(self.output[2]).zip(self.crop_rows(dims)) {
             for (value, &sample) in target[range].iter_mut().zip(line) {
-                *value = f64::from(sample);
+                *value = sample.into();
             }
         }
     }
@@ -853,7 +888,13 @@ impl Convolution {
     }
 
     /// Transpose of [`Self::gather`].
-    fn scatter(&self, input: &[f32], reversed: &[f32], target: &mut Vec<Accumulator>, dims: Dims) {
+    fn scatter(
+        &self,
+        input: &[impl Copy + Into<f64> + Sync],
+        reversed: &[f32],
+        target: &mut Vec<Accumulator>,
+        dims: Dims,
+    ) {
         target.resize(dims[0] * dims[1] * dims[2], Accumulator::default());
         let [depth, height, width] = self.output;
         let [kd, kh, kw] = self.kernel;
@@ -871,7 +912,7 @@ impl Convolution {
                         for (kx, tap) in reversed[(kz * kh + ky) * kw..][..kw].iter().enumerate() {
                             if *tap != 0.0 {
                                 for (value, sample) in row[kx..kx + width].iter_mut().zip(line) {
-                                    value.add(f64::from(*tap) * f64::from(*sample));
+                                    value.add(f64::from(*tap) * (*sample).into());
                                 }
                             }
                         }
@@ -949,10 +990,11 @@ fn multiply(plan: &RealFft, work: &mut FftWorkspace, other: &[Complex64], adjoin
 }
 
 /// Whether a nonzero sample could be buried in transform roundoff.
-fn extreme(values: &[f32], peak: f64) -> bool {
-    values
-        .iter()
-        .any(|&x| x != 0.0 && f64::from(x.abs()) < FAINT * peak)
+fn extreme(values: &[impl Copy + Into<f64>], peak: f64) -> bool {
+    values.iter().any(|&x| {
+        let magnitude = x.into().abs();
+        magnitude > 0.0 && magnitude < FAINT * peak
+    })
 }
 
 /// Separate widely different magnitudes without splitting ordinary blurs.

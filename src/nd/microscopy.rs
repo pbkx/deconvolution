@@ -2,6 +2,10 @@
 //!
 //! Volume and PSF arrays use `(depth, height, width)` order and are restored
 //! through the same configuration builders as the image APIs.
+//!
+//! Richardson-Lucy and the three maximum-likelihood solvers require a
+//! nonnegative PSF and treat negative observations as zero. A single slice
+//! uses the image defaults for regularization and iteration limits.
 
 use ndarray::Array3;
 
@@ -117,12 +121,12 @@ pub fn cmle_with(
     algorithms::cmle_array3_with(volume, &kernel, config)
 }
 
-/// Restore a 3D volume with Gaussian maximum-likelihood estimation.
+/// Restore a 3D volume with Good's roughness maximum-likelihood estimation.
 ///
 /// # Errors
 ///
 /// Returns an error for empty or non-finite volumes, invalid 3D PSFs, invalid
-/// SNR, acuity, roughness, TV, or EM settings, or non-finite updates.
+/// SNR, acuity, roughness, or EM settings, or non-finite updates.
 pub fn gmle(volume: &Array3<f32>, psf: &Array3<f32>) -> Result<(Array3<f32>, SolveReport)> {
     gmle_with(volume, psf, &Gmle::new())
 }
@@ -132,7 +136,7 @@ pub fn gmle(volume: &Array3<f32>, psf: &Array3<f32>) -> Result<(Array3<f32>, Sol
 /// # Errors
 ///
 /// Returns an error for empty or non-finite volumes, invalid 3D PSFs, invalid
-/// SNR, acuity, roughness, TV, or EM settings, or non-finite updates.
+/// SNR, acuity, roughness, or EM settings, or non-finite updates.
 pub fn gmle_with(
     volume: &Array3<f32>,
     psf: &Array3<f32>,
@@ -142,7 +146,7 @@ pub fn gmle_with(
     algorithms::gmle_array3_with(volume, &kernel, config)
 }
 
-/// Restore a 3D volume with quadratic maximum-likelihood estimation.
+/// Restore a 3D volume with quick maximum-likelihood estimation.
 ///
 /// # Errors
 ///
