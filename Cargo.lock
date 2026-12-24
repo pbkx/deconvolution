@@ -366,6 +366,7 @@ dependencies = [
  "criterion",
  "half",
  "image",
+ "libm",
  "ndarray",
  "num-complex",
  "rand 0.10.1",
