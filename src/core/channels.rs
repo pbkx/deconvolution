@@ -3,10 +3,12 @@
 //! Channel modes, alpha handling, and output ranges are independent of the
 //! single-channel solver. Alpha is copied unchanged when rebuilding an image.
 
+use std::borrow::Cow;
+
 use image::DynamicImage;
 use ndarray::{Array, Dimension};
 
-use super::convert::{read_planar, write_planar};
+use super::convert::{Planar, read_planar, write_planar};
 use super::diagnostics::{SolveReport, merge_reports};
 use super::grid::Dims;
 use super::ops::compensated_sum;
@@ -98,24 +100,71 @@ impl SampleRange {
         value.clamp(self.min, self.max) as f32
     }
 
-    /// Bound a plane of already validated samples.
-    fn apply(self, values: &mut [f32]) {
-        for value in values {
-            *value = self.clip(f64::from(*value));
-        }
+    /// Clip validated solver samples in working precision before narrowing.
+    fn apply(self, values: Vec<impl Into<f64>>) -> Vec<f32> {
+        values.into_iter().map(|v| self.clip(v.into())).collect()
+    }
+}
+
+/// Luminance in native image units, rounded after summing all three colors.
+fn luminance(red: &[f32], green: &[f32], blue: &[f32]) -> Vec<f32> {
+    red.iter()
+        .zip(green)
+        .zip(blue)
+        .map(|((&r, &g), &b)| {
+            compensated_sum([
+                LUMA[0] * f64::from(r),
+                LUMA[1] * f64::from(g),
+                LUMA[2] * f64::from(b),
+            ]) as f32
+        })
+        .collect()
+}
+
+/// Scale straight color by opacity for a premultiplied solve.
+fn premultiply(plane: &[f32], alpha: &[f32]) -> Vec<f32> {
+    plane.iter().zip(alpha).map(|(v, a)| v * a).collect()
+}
+
+/// Planes seen by the solver when estimating one spectrum for the whole image.
+/// This keeps hidden colors and discarded chroma out of the fit.
+pub(crate) fn analysis_planes(planar: &Planar, mode: ChannelMode) -> Cow<'_, [Vec<f32>]> {
+    match (mode, &planar.alpha, planar.color.as_slice()) {
+        (ChannelMode::LumaOnly, _, [r, g, b]) => Cow::Owned(vec![luminance(r, g, b)]),
+        (ChannelMode::PremultipliedAlpha, Some(alpha), planes) => Cow::Owned(
+            planes
+                .iter()
+                .map(|plane| premultiply(plane, alpha))
+                .collect(),
+        ),
+        (_, _, planes) => Cow::Borrowed(planes),
     }
 }
 
 /// Restore every color channel of an image according to its channel mode.
-pub(crate) fn restore_image<S>(
+pub(crate) fn restore_image<S, T>(
     image: &DynamicImage,
+    output: Output,
+    solve: S,
+) -> Result<(DynamicImage, SolveReport)>
+where
+    T: Copy + Into<f64>,
+    S: FnMut(Channel<'_>) -> Result<(Vec<T>, SolveReport)>,
+{
+    restore_planar(image, &read_planar(image)?, output, solve)
+}
+
+/// Restore an image using the same samples that supplied its noise estimate.
+pub(crate) fn restore_planar<S, T>(
+    image: &DynamicImage,
+    planar: &Planar,
     output: Output,
     mut solve: S,
 ) -> Result<(DynamicImage, SolveReport)>
 where
-    S: FnMut(Channel<'_>) -> Result<(Vec<f32>, SolveReport)>,
+    T: Copy + Into<f64>,
+    S: FnMut(Channel<'_>) -> Result<(Vec<T>, SolveReport)>,
 {
-    let planar = read_planar(image)?;
     let dims = [1, planar.height, planar.width];
     let range = output.range(planar.sample_max)?;
     let mut run = |values: &[f32]| {
@@ -135,18 +184,7 @@ where
     let mut color = Vec::with_capacity(planar.color.len());
     match (output.channel_mode, &planar.alpha, planar.color.as_slice()) {
         (ChannelMode::LumaOnly, _, [red, green, blue]) => {
-            let luma: Vec<f32> = red
-                .iter()
-                .zip(green)
-                .zip(blue)
-                .map(|((&r, &g), &b)| {
-                    compensated_sum([
-                        LUMA[0] * f64::from(r),
-                        LUMA[1] * f64::from(g),
-                        LUMA[2] * f64::from(b),
-                    ]) as f32
-                })
-                .collect();
+            let luma = luminance(red, green, blue);
             let (restored, report) = run(&luma)?;
             reports.push(report);
             for plane in &planar.color {
@@ -157,7 +195,7 @@ where
                         .map(|(&value, (&after, &before))| {
                             range.clip(compensated_sum([
                                 f64::from(value),
-                                f64::from(after),
+                                after.into(),
                                 -f64::from(before),
                             ]))
                         })
@@ -167,30 +205,34 @@ where
         }
         (ChannelMode::PremultipliedAlpha, Some(alpha), planes) => {
             for plane in planes {
-                let weighted: Vec<f32> = plane.iter().zip(alpha).map(|(v, a)| v * a).collect();
-                let (mut restored, report) = run(&weighted)?;
+                let weighted = premultiply(plane, alpha);
+                let (restored, report) = run(&weighted)?;
                 reports.push(report);
-                for (((value, &a), &original), &before) in
-                    restored.iter_mut().zip(alpha).zip(plane).zip(&weighted)
-                {
-                    // An unchanged premultiplied sample may have lost bits at
-                    // tiny opacity. Keep its original straight color exactly.
-                    let straight = if a == 0.0 || *value == before {
-                        f64::from(original)
-                    } else {
-                        f64::from(*value) / f64::from(a)
-                    };
-                    *value = range.clip(straight);
-                }
-                color.push(restored);
+                let straight = restored
+                    .into_iter()
+                    .zip(alpha)
+                    .zip(plane)
+                    .zip(&weighted)
+                    .map(|(((value, &a), &original), &before)| {
+                        // An unchanged premultiplied sample may have lost bits at
+                        // tiny opacity. Keep its original straight color exactly.
+                        let value = value.into();
+                        let sample = if a == 0.0 || value == f64::from(before) {
+                            f64::from(original)
+                        } else {
+                            value / f64::from(a)
+                        };
+                        range.clip(sample)
+                    })
+                    .collect();
+                color.push(straight);
             }
         }
         (_, _, planes) => {
             for plane in planes {
-                let (mut restored, report) = run(plane)?;
-                range.apply(&mut restored);
+                let (restored, report) = run(plane)?;
                 reports.push(report);
-                color.push(restored);
+                color.push(range.apply(restored));
             }
         }
     }
@@ -199,25 +241,25 @@ where
 }
 
 /// Restore a single-channel image or volume.
-pub(crate) fn restore_array<D, S>(
+pub(crate) fn restore_array<D, S, T>(
     image: &Array<f32, D>,
     output: Output,
     mut solve: S,
 ) -> Result<(Array<f32, D>, SolveReport)>
 where
     D: Dimension,
-    S: FnMut(Channel<'_>) -> Result<(Vec<f32>, SolveReport)>,
+    T: Copy + Into<f64>,
+    S: FnMut(Channel<'_>) -> Result<(Vec<T>, SolveReport)>,
 {
     let (values, dims) = to_buffer(image)?;
     let range = output.range(None)?;
-    let (mut restored, report) = solve(Channel {
+    let (restored, report) = solve(Channel {
         values: &values,
         dims,
         sample_max: None,
     })?;
     finite(&restored)?;
-    range.apply(&mut restored);
-    Ok((from_buffer(image, restored)?, report))
+    Ok((from_buffer(image, range.apply(restored))?, report))
 }
 
 #[cfg(test)]
@@ -336,7 +378,7 @@ mod tests {
         .unwrap();
         assert_eq!(out.to_luma8().into_raw(), [2, 7]);
         output.bounds = (0.25, 0.75);
-        let err = restore_image(&image, output, |_| unreachable!()).unwrap_err();
+        let err = restore_image::<_, f32>(&image, output, |_| unreachable!()).unwrap_err();
         assert_eq!(err, Error::InvalidParameter);
     }
 

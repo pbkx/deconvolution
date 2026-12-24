@@ -8,6 +8,7 @@ mod krylov;
 mod mle;
 mod proximal;
 mod rl;
+mod spectral_grid;
 mod wiener;
 
 pub use constrained::{Bvls, Nnls, bvls, bvls_with, nnls, nnls_with};
@@ -33,7 +34,7 @@ pub use rl::{
 pub use wiener::{
     UnsupervisedWiener, Wiener, unsupervised_wiener, unsupervised_wiener_with, wiener, wiener_with,
 };
-pub(crate) use wiener::{unsupervised_wiener_array2_with, wiener_array2_with, wiener_array3_with};
+pub(crate) use wiener::{unsupervised_wiener_array, wiener_array};
 
 /// Array entry points for `nd` until it calls `known_psf::run_array` itself.
 macro_rules! array_entry_points {
@@ -69,4 +70,31 @@ array_entry_points! {
     cmle_array3_with: Array3, Kernel3D, Cmle;
     gmle_array3_with: Array3, Kernel3D, Gmle;
     qmle_array3_with: Array3, Kernel3D, Qmle;
+}
+
+/// Wiener filtering for a validated 2D kernel.
+pub(crate) fn wiener_array2_with(
+    image: &ndarray::Array2<f32>,
+    psf: &crate::Kernel2D,
+    config: &Wiener,
+) -> crate::Result<ndarray::Array2<f32>> {
+    wiener_array(image, psf.as_array(), config)
+}
+
+/// Wiener filtering for a validated 3D kernel.
+pub(crate) fn wiener_array3_with(
+    volume: &ndarray::Array3<f32>,
+    psf: &crate::Kernel3D,
+    config: &Wiener,
+) -> crate::Result<ndarray::Array3<f32>> {
+    wiener_array(volume, psf.as_array(), config)
+}
+
+/// Fit the spectrum and filter a 2D array with diagnostics.
+pub(crate) fn unsupervised_wiener_array2_with(
+    image: &ndarray::Array2<f32>,
+    psf: &crate::Kernel2D,
+    config: &UnsupervisedWiener,
+) -> crate::Result<(ndarray::Array2<f32>, crate::SolveReport)> {
+    unsupervised_wiener_array(image, psf.as_array(), config)
 }

@@ -141,8 +141,13 @@
 //!
 //! ## Algorithm Families
 //!
-//! Spectral and inverse filters:
-//! Frequency-domain restoration.
+//! Spectral and inverse filters
+//!
+//! [`spectral::wiener`] estimates the noise and image spectrum by default.
+//! Set [`spectral::Wiener::nsr`] for a fixed ratio. These filters normalize
+//! the PSF to unit sum and regularize deviations from the mean.
+//! Wiener and regularized inverse filters estimate the surroundings of the
+//! frame unless you specify a boundary. Use [`Padding::None`] for periodic data.
 //!
 //! - [`spectral::naive_inverse_filter`]
 //! - [`spectral::inverse_filter`]

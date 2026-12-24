@@ -119,17 +119,20 @@ fn scalar_wiener_preserves_the_mean_and_shrinks_deviations() {
 }
 
 #[test]
-fn unsupervised_fit_still_measures_total_power_before_restoration() {
+fn unsupervised_fit_uses_the_configured_fallback_for_flat_images() {
     let input = Array2::from_elem((8, 8), 0.5_f32);
-    let config = UnsupervisedWiener::new()
-        .initial_nsr(0.25)
-        .min_iterations(1)
-        .max_iterations(1);
-    let (restored, report) =
-        nd::known_psf::unsupervised_wiener_with(&input, &array![[1.]], &config).unwrap();
-    // With an identity blur, the first residual is 0.25 times the estimate.
-    assert!((report.estimated_nsr.unwrap() - 0.25_f32.powi(2)).abs() < 1e-6);
-    assert_eq!(restored, input);
+    for (initial, expected) in [(0.25, 0.25), (0.0, 3e-4)] {
+        let config = UnsupervisedWiener::new()
+            .initial_nsr(initial)
+            .collect_history(true);
+        let (restored, report) =
+            nd::known_psf::unsupervised_wiener_with(&input, &array![[1.]], &config).unwrap();
+        assert_eq!(report.estimated_nsr, Some(expected));
+        assert_eq!(report.iterations, 0);
+        assert!(report.objective_history.is_empty());
+        assert!(report.residual_history.is_empty());
+        assert_eq!(restored, input);
+    }
 }
 
 #[test]

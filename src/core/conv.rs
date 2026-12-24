@@ -238,7 +238,7 @@ impl Convolution {
                     kernel,
                     self.kernel,
                     *grid,
-                    &self.axes,
+                    self.axes.each_ref().map(|axis| axis.circular),
                     &mut fft.real,
                     sums,
                     |i| visible(i, self.kernel, self.output, self.boundary),
@@ -586,7 +586,7 @@ impl Convolution {
                 samples,
                 self.kernel,
                 *grid,
-                &self.axes,
+                self.axes.each_ref().map(|axis| axis.circular),
                 &mut taps,
                 &mut Vec::new(),
                 |i| visible(i, self.kernel, self.output, self.boundary),
@@ -651,10 +651,11 @@ impl Convolution {
                 self.embed(weights, &mut workspace.real, *grid);
                 plan.forward(workspace);
                 multiply(plan, workspace, image_spectrum, true);
+                let circular = self.axes.each_ref().map(|axis| axis.circular);
                 let (x, y) = (magnitude(image), magnitude(weights));
                 if (extreme(image, x) || extreme(weights, y))
                     && (0..kernel_len).any(|i| {
-                        let p = lag_position(i, self.kernel, *grid, &self.axes);
+                        let p = lag_position(i, self.kernel, *grid, circular);
                         workspace.real[p].abs() < FAINT * x * y
                     })
                 {
@@ -665,7 +666,7 @@ impl Convolution {
                 }
                 for (index, value) in output.iter_mut().enumerate() {
                     if visible(index, self.kernel, self.output, self.boundary) {
-                        let position = lag_position(index, self.kernel, *grid, &self.axes);
+                        let position = lag_position(index, self.kernel, *grid, circular);
                         *value = workspace.real[position] as f32;
                     }
                 }
@@ -1092,12 +1093,37 @@ fn refine_product(
     }
 }
 
+/// Transform a centered kernel on a periodic grid without changing its gain.
+///
+/// The same lag mapping and compensated folding apply to blur kernels and
+/// signed regularizers, including kernels larger than the frame.
+pub(crate) fn periodic_transfer(plan: &RealFft, samples: &[f32], kernel: Dims) -> Vec<Complex64> {
+    let mut work = FftWorkspace::default();
+    let dc = kernel_grid(
+        samples,
+        kernel,
+        plan.dims,
+        [true; 3],
+        &mut work.real,
+        &mut Vec::new(),
+        |_| true,
+    );
+    // Some prime-length FFTs introduce roundoff even for an impulse at
+    // the origin. Its exact constant response avoids mixing unrelated samples.
+    if work.real[1..].iter().all(|&v| v == 0.0) {
+        return vec![Complex64::from(dc); plan.spectrum_len()];
+    }
+    plan.forward(&mut work);
+    work.spectrum[0] = Complex64::from(dc);
+    work.spectrum
+}
+
 /// Embed the visible taps and return their sum before the FFT can round it.
 fn kernel_grid(
     samples: &[f32],
     kernel: Dims,
     grid: Dims,
-    axes: &[Axis; 3],
+    circular: [bool; 3],
     data: &mut Vec<f64>,
     sums: &mut Vec<Accumulator>,
     visible: impl Fn(usize) -> bool,
@@ -1111,7 +1137,7 @@ fn kernel_grid(
         sums.resize(len, Accumulator::default());
         for (index, &value) in samples.iter().enumerate() {
             dc.add(f64::from(value));
-            sums[lag_position(index, kernel, grid, axes)].add(f64::from(value));
+            sums[lag_position(index, kernel, grid, circular)].add(f64::from(value));
         }
         data.extend(sums.iter().map(|sum| sum.total()));
     } else {
@@ -1120,7 +1146,7 @@ fn kernel_grid(
             // Off-frame taps can swamp the entire visible response.
             if visible(index) {
                 dc.add(f64::from(value));
-                data[lag_position(index, kernel, grid, axes)] = f64::from(value);
+                data[lag_position(index, kernel, grid, circular)] = f64::from(value);
             }
         }
     }
@@ -1222,11 +1248,11 @@ fn unravel(index: usize, dims: Dims) -> Dims {
 }
 
 /// Grid position that stores kernel sample `index`.
-fn lag_position(index: usize, kernel: Dims, grid: Dims, axes: &[Axis; 3]) -> usize {
+fn lag_position(index: usize, kernel: Dims, grid: Dims, circular: [bool; 3]) -> usize {
     let coordinate = unravel(index, kernel);
     let mut position = 0;
     for axis in 0..3 {
-        let lag = if axes[axis].circular {
+        let lag = if circular[axis] {
             let shifted = coordinate[axis] as i64 - (kernel[axis] / 2) as i64;
             shifted.rem_euclid(grid[axis] as i64) as usize
         } else {

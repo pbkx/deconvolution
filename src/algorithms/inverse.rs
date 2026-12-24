@@ -1,26 +1,32 @@
-use image::DynamicImage;
-use ndarray::{Array2, Array3, Axis};
-use num_complex::Complex32;
+//! Direct, stabilized and regularized spectral inversion.
 
-use crate::legacy::convert::{PlanarImage, rebuild_dynamic_like};
-use crate::legacy::fft::{fft2_forward_real, fft2_inverse_complex};
-use crate::legacy::plan_cache::PlanCache;
-use crate::legacy::regularizer::RegOperator2D;
-use crate::legacy::regularizer::spectral_response_2d;
-use crate::legacy::util::next_fast_len;
-use crate::otf::Transfer2D;
-use crate::otf::convert::psf2otf;
-use crate::preprocess::normalize_range;
+use image::DynamicImage;
+use num_complex::Complex64;
+
+use super::known_psf::is_volume;
+use super::spectral_grid::{SpectralFilter, SpectralGrid, SpectralPsf, closed_form_report};
+use crate::core::channels::{Output, restore_image};
+use crate::core::grid::Dims;
+use crate::core::regularizer::{RegOperator, RegOperator2D, RegOperator3D};
+use crate::core::validate::{nonnegative, positive};
 use crate::psf::Kernel2D;
-use crate::psf::support::validate;
-use crate::{Error, Padding, RangePolicy, Result};
+use crate::{Boundary, ChannelMode, Error, Padding, RangePolicy, Result};
+
+/// Transfer magnitude that counts as zero, the resolution of `f32` PSF samples.
+const NO_TRANSFER: f64 = f32::EPSILON as f64;
 
 #[derive(Debug, Clone, PartialEq)]
 /// Configuration shared by naive, stabilized, and truncated inverse filters.
 pub struct InverseFilter {
+    /// Lower bound on transfer magnitude before inversion.
     stabilization_floor: f32,
+    /// Discard frequencies with smaller transfer magnitude.
     truncation_cutoff: f32,
+    /// Requested spectral grid size or padding policy.
     padding: Padding,
+    /// Extension rule, or an estimate of the missing surroundings.
+    boundary: Option<Boundary>,
+    /// Clipping applied after restoration.
     range_policy: RangePolicy,
 }
 
@@ -30,6 +36,7 @@ impl Default for InverseFilter {
             stabilization_floor: 1e-3,
             truncation_cutoff: 1e-2,
             padding: Padding::None,
+            boundary: None,
             range_policy: RangePolicy::PreserveInput,
         }
     }
@@ -42,6 +49,7 @@ impl InverseFilter {
     }
 
     /// Set the minimum transfer magnitude used by stabilized inversion.
+    /// Frequencies indistinguishable from zero are discarded.
     pub fn stabilization_floor(mut self, value: f32) -> Self {
         self.stabilization_floor = value;
         self
@@ -54,8 +62,23 @@ impl InverseFilter {
     }
 
     /// Set the FFT padding policy.
+    ///
+    /// The default is [`Padding::None`]. Plain inversion amplifies any mismatch
+    /// between padded samples and the blur model, so padding only helps when the
+    /// floor or cutoff is generous.
     pub fn padding(mut self, value: Padding) -> Self {
         self.padding = value;
+        self
+    }
+
+    /// Assume what surrounds the frame.
+    ///
+    /// By default the filter estimates the light around the frame in a few extra
+    /// passes, which avoids ringing at the borders. Any boundary set here is taken
+    /// as given and needs a single pass. It has no effect with [`Padding::None`],
+    /// where the FFT wraps around.
+    pub fn boundary(mut self, value: Boundary) -> Self {
+        self.boundary = Some(value);
         self
     }
 
@@ -69,23 +92,34 @@ impl InverseFilter {
 #[derive(Debug, Clone, Copy)]
 /// Configuration for inverse filtering with a borrowed regularization operator.
 ///
+/// On the periodic grid, the filter minimizes `||y - A x||^2 + lambda ||L x||^2`
+/// for deviations from the image mean, subject to the stabilization floor.
+///
 /// The regularizer reference must outlive the solver call.
 pub struct RegularizedInverseFilter<'a> {
-    lambda: f32,
+    /// Penalty weight, with a default chosen for the grid and operator.
+    lambda: Option<f32>,
+    /// Lower bound on transfer magnitude before inversion.
     stabilization_floor: f32,
-    padding: Padding,
+    /// Requested spectral grid size or padding policy.
+    padding: Option<Padding>,
+    /// Extension rule, or an estimate of the missing surroundings.
+    boundary: Option<Boundary>,
+    /// Clipping applied after restoration.
     range_policy: RangePolicy,
-    regularizer: Option<RegOperator2D<'a>>,
+    /// Penalty whose squared response enters the denominator.
+    regularizer: RegOperator<'a>,
 }
 
 impl<'a> Default for RegularizedInverseFilter<'a> {
     fn default() -> Self {
         Self {
-            lambda: 1e-2,
+            lambda: None,
             stabilization_floor: 1e-3,
-            padding: Padding::None,
+            padding: None,
+            boundary: None,
             range_policy: RangePolicy::PreserveInput,
-            regularizer: None,
+            regularizer: RegOperator::Image(RegOperator2D::Laplacian),
         }
     }
 }
@@ -97,20 +131,37 @@ impl<'a> RegularizedInverseFilter<'a> {
     }
 
     /// Set the nonnegative regularization weight.
+    ///
+    /// The default is `0.1` for images. For volumes it is `0.001`, or `0.003` with an
+    /// identity operator.
     pub fn lambda(mut self, value: f32) -> Self {
-        self.lambda = value;
+        self.lambda = Some(value);
         self
     }
 
-    /// Set the minimum denominator used by the spectral inverse.
+    /// Set a positive stabilization floor. Its square bounds the denominator below.
     pub fn stabilization_floor(mut self, value: f32) -> Self {
         self.stabilization_floor = value;
         self
     }
 
     /// Set the FFT padding policy.
+    ///
+    /// The default is [`Padding::Same`]. A custom transfer or [`Boundary::Periodic`]
+    /// uses [`Padding::None`] by default to preserve the grid period.
     pub fn padding(mut self, value: Padding) -> Self {
-        self.padding = value;
+        self.padding = Some(value);
+        self
+    }
+
+    /// Assume what surrounds the frame.
+    ///
+    /// By default the filter estimates the light around the frame in a few extra
+    /// passes, which avoids ringing at the borders. Any boundary set here is taken
+    /// as given and needs a single pass. It has no effect with [`Padding::None`],
+    /// where the FFT wraps around.
+    pub fn boundary(mut self, value: Boundary) -> Self {
+        self.boundary = Some(value);
         self
     }
 
@@ -121,8 +172,20 @@ impl<'a> RegularizedInverseFilter<'a> {
     }
 
     /// Set the borrowed regularization operator.
+    ///
+    /// The built-in operators also work on volumes, where they include the depth
+    /// axis. Use [`Self::regularizer_3d`] for a custom one.
     pub fn regularizer(mut self, value: RegOperator2D<'a>) -> Self {
-        self.regularizer = Some(value);
+        self.regularizer = RegOperator::Image(value);
+        self
+    }
+
+    /// Set the borrowed regularization operator for a volume.
+    ///
+    /// Built-in penalties also work on images. Custom 3D kernels and transfers
+    /// require a volume, even when they contain a single slice.
+    pub fn regularizer_3d(mut self, value: RegOperator3D<'a>) -> Self {
+        self.regularizer = RegOperator::Volume(value);
         self
     }
 }
@@ -130,18 +193,25 @@ impl<'a> RegularizedInverseFilter<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 /// Configuration for closed-form Tikhonov inverse filtering.
 pub struct TikhonovInverseFilter {
-    lambda: f32,
+    /// Penalty weight, with a default chosen for the grid and operator.
+    lambda: Option<f32>,
+    /// Lower bound on transfer magnitude before inversion.
     stabilization_floor: f32,
-    padding: Padding,
+    /// Requested spectral grid size or padding policy.
+    padding: Option<Padding>,
+    /// Extension rule, or an estimate of the missing surroundings.
+    boundary: Option<Boundary>,
+    /// Clipping applied after restoration.
     range_policy: RangePolicy,
 }
 
 impl Default for TikhonovInverseFilter {
     fn default() -> Self {
         Self {
-            lambda: 1e-2,
+            lambda: None,
             stabilization_floor: 1e-3,
-            padding: Padding::None,
+            padding: None,
+            boundary: None,
             range_policy: RangePolicy::PreserveInput,
         }
     }
@@ -154,20 +224,35 @@ impl TikhonovInverseFilter {
     }
 
     /// Set the nonnegative Tikhonov weight.
+    ///
+    /// The default is `0.1` for images and `0.003` for volumes.
     pub fn lambda(mut self, value: f32) -> Self {
-        self.lambda = value;
+        self.lambda = Some(value);
         self
     }
 
-    /// Set the minimum denominator used by the spectral inverse.
+    /// Set a positive stabilization floor. Its square bounds the denominator below.
     pub fn stabilization_floor(mut self, value: f32) -> Self {
         self.stabilization_floor = value;
         self
     }
 
     /// Set the FFT padding policy.
+    ///
+    /// The default is [`Padding::Same`], or [`Padding::None`] for [`Boundary::Periodic`].
     pub fn padding(mut self, value: Padding) -> Self {
-        self.padding = value;
+        self.padding = Some(value);
+        self
+    }
+
+    /// Assume what surrounds the frame.
+    ///
+    /// By default the filter estimates the light around the frame in a few extra
+    /// passes, which avoids ringing at the borders. Any boundary set here is taken
+    /// as given and needs a single pass. It has no effect with [`Padding::None`],
+    /// where the FFT wraps around.
+    pub fn boundary(mut self, value: Boundary) -> Self {
+        self.boundary = Some(value);
         self
     }
 
@@ -199,7 +284,7 @@ pub fn naive_inverse_filter_with(
     psf: &Kernel2D,
     config: &InverseFilter,
 ) -> Result<DynamicImage> {
-    restore(image, psf, config, Mode::Naive)
+    invert_image(image, psf, config, Mode::Naive)
 }
 
 /// Restore an image with stabilized inverse filtering.
@@ -223,7 +308,7 @@ pub fn inverse_filter_with(
     psf: &Kernel2D,
     config: &InverseFilter,
 ) -> Result<DynamicImage> {
-    restore(image, psf, config, Mode::Stabilized)
+    invert_image(image, psf, config, Mode::Stabilized)
 }
 
 /// Restore an image with truncated inverse filtering.
@@ -247,7 +332,7 @@ pub fn truncated_inverse_filter_with(
     psf: &Kernel2D,
     config: &InverseFilter,
 ) -> Result<DynamicImage> {
-    restore(image, psf, config, Mode::Truncated)
+    invert_image(image, psf, config, Mode::Truncated)
 }
 
 /// Restore an image with inverse filtering and a regularization operator.
@@ -271,7 +356,7 @@ pub fn regularized_inverse_filter_with(
     psf: &Kernel2D,
     config: &RegularizedInverseFilter<'_>,
 ) -> Result<DynamicImage> {
-    restore_regularized(image, psf, config)
+    regularize_image(image, psf, config)
 }
 
 /// Restore an image with closed-form Tikhonov inverse filtering.
@@ -295,420 +380,223 @@ pub fn tikhonov_inverse_filter_with(
     psf: &Kernel2D,
     config: &TikhonovInverseFilter,
 ) -> Result<DynamicImage> {
-    restore_tikhonov(image, psf, config)
+    regularize_image(image, psf, &config.as_regularized())
 }
 
 #[derive(Debug, Clone, Copy)]
+/// Treatment of weak frequencies in unregularized inversion.
 enum Mode {
+    /// Divide directly, failing at transfer zeros.
     Naive,
+    /// Limit the gain using the stabilization floor.
     Stabilized,
+    /// Discard weak frequencies and stabilize the others.
     Truncated,
 }
 
-fn restore(
-    image: &DynamicImage,
-    psf: &Kernel2D,
-    config: &InverseFilter,
-    mode: Mode,
-) -> Result<DynamicImage> {
-    validate(psf)?;
-    validate_config(config)?;
-
-    let planar = PlanarImage::from_dynamic(image)?;
-    let (width_u32, height_u32) = planar.dimensions();
-    let width = usize::try_from(width_u32).map_err(|_| Error::DimensionMismatch)?;
-    let height = usize::try_from(height_u32).map_err(|_| Error::DimensionMismatch)?;
-    if width == 0 || height == 0 {
-        return Err(Error::EmptyImage);
-    }
-
-    let restored_color = restore_color(planar.color(), psf, config, mode)?;
-    rebuild_dynamic_like(image, &restored_color)
+/// Precomputed filter for one image size.
+struct Filter {
+    /// Shared transform plan and boundary geometry.
+    grid: SpectralGrid,
+    /// Response applied to every channel on the grid.
+    filter: SpectralFilter,
 }
 
-fn restore_regularized(
-    image: &DynamicImage,
-    psf: &Kernel2D,
-    config: &RegularizedInverseFilter<'_>,
-) -> Result<DynamicImage> {
-    validate(psf)?;
-    validate_regularized_config(config)?;
-
-    let planar = PlanarImage::from_dynamic(image)?;
-    let (width_u32, height_u32) = planar.dimensions();
-    let width = usize::try_from(width_u32).map_err(|_| Error::DimensionMismatch)?;
-    let height = usize::try_from(height_u32).map_err(|_| Error::DimensionMismatch)?;
-    if width == 0 || height == 0 {
-        return Err(Error::EmptyImage);
+impl InverseFilter {
+    /// Prepare the filter once for the whole image.
+    fn build(&self, psf: &SpectralPsf<'_>, image: Dims, mode: Mode) -> Result<Filter> {
+        positive(self.stabilization_floor)?;
+        nonnegative(self.truncation_cutoff)?;
+        reject_volume_padding(self.padding)?;
+        let grid = SpectralGrid::new(image, psf.dims, self.padding, self.boundary)?;
+        let floor = f64::from(self.stabilization_floor);
+        let cutoff = f64::from(self.truncation_cutoff);
+        let filter = grid.design(psf, |_, transfer| {
+            let magnitude = transfer.norm();
+            Ok(match mode {
+                Mode::Naive if magnitude <= NO_TRANSFER => return Err(Error::ConvergenceFailure),
+                Mode::Truncated if magnitude < cutoff => Complex64::default(),
+                // A missing frequency has no recoverable amplitude or phase.
+                _ if magnitude == 0.0 => Complex64::default(),
+                Mode::Stabilized | Mode::Truncated if magnitude <= floor => {
+                    invert_with_floor(transfer, floor)
+                }
+                _ => transfer.inv(),
+            })
+        })?;
+        Ok(Filter { grid, filter })
     }
-
-    let restored_color = restore_color_regularized(planar.color(), psf, config)?;
-    rebuild_dynamic_like(image, &restored_color)
 }
 
-fn restore_tikhonov(
-    image: &DynamicImage,
-    psf: &Kernel2D,
-    config: &TikhonovInverseFilter,
-) -> Result<DynamicImage> {
-    validate_tikhonov_config(config)?;
-
-    let regularized = RegularizedInverseFilter::new()
-        .lambda(config.lambda)
-        .stabilization_floor(config.stabilization_floor)
-        .padding(config.padding)
-        .range_policy(config.range_policy)
-        .regularizer(RegOperator2D::Identity);
-
-    restore_regularized(image, psf, &regularized)
+/// Invert `transfer` as if its magnitude were `floor`, keeping its phase.
+fn invert_with_floor(transfer: Complex64, floor: f64) -> Complex64 {
+    let magnitude = transfer.norm();
+    transfer.conj() / (magnitude * floor)
 }
 
-fn restore_color(
-    color: &Array3<f32>,
-    psf: &Kernel2D,
-    config: &InverseFilter,
-    mode: Mode,
-) -> Result<Array3<f32>> {
-    let shape = color.shape();
-    if shape.len() != 3 {
-        return Err(Error::DimensionMismatch);
-    }
-    let channels = shape[0];
-    let height = shape[1];
-    let width = shape[2];
-    if channels == 0 || height == 0 || width == 0 {
-        return Err(Error::EmptyImage);
-    }
-
-    let fft_dims = resolve_fft_dims((height, width), psf.dims(), config.padding)?;
-    let otf = psf2otf(psf, fft_dims)?;
-
-    let mut output = Array3::zeros((channels, height, width));
-    let mut cache = PlanCache::new();
-    for channel_idx in 0..channels {
-        let channel = color.index_axis(Axis(0), channel_idx).to_owned();
-        let restored = restore_channel(&channel, &otf, config, mode, &mut cache)?;
-        output
-            .index_axis_mut(Axis(0), channel_idx)
-            .assign(&restored);
-    }
-
-    Ok(output)
-}
-
-fn restore_color_regularized(
-    color: &Array3<f32>,
-    psf: &Kernel2D,
-    config: &RegularizedInverseFilter<'_>,
-) -> Result<Array3<f32>> {
-    let shape = color.shape();
-    if shape.len() != 3 {
-        return Err(Error::DimensionMismatch);
-    }
-    let channels = shape[0];
-    let height = shape[1];
-    let width = shape[2];
-    if channels == 0 || height == 0 || width == 0 {
-        return Err(Error::EmptyImage);
-    }
-
-    let fft_dims = resolve_fft_dims((height, width), psf.dims(), config.padding)?;
-    let otf = psf2otf(psf, fft_dims)?;
-    let regularizer = config.regularizer.unwrap_or(RegOperator2D::Laplacian);
-    let regularizer_transfer = spectral_response_2d(regularizer, fft_dims)?;
-
-    let mut output = Array3::zeros((channels, height, width));
-    let mut cache = PlanCache::new();
-    for channel_idx in 0..channels {
-        let channel = color.index_axis(Axis(0), channel_idx).to_owned();
-        let restored = restore_channel_regularized(
-            &channel,
-            otf.as_array(),
-            &regularizer_transfer,
-            config.lambda,
-            config.stabilization_floor,
-            config.range_policy,
-            &mut cache,
-        )?;
-        output
-            .index_axis_mut(Axis(0), channel_idx)
-            .assign(&restored);
-    }
-
-    Ok(output)
-}
-
-fn restore_channel(
-    input: &Array2<f32>,
-    otf: &Transfer2D,
-    config: &InverseFilter,
-    mode: Mode,
-    cache: &mut PlanCache,
-) -> Result<Array2<f32>> {
-    if input.is_empty() {
-        return Err(Error::EmptyImage);
-    }
-    if input.iter().any(|value| !value.is_finite()) {
-        return Err(Error::NonFiniteInput);
-    }
-
-    let (height, width) = input.dim();
-    let padded = pad_to_dims(input, otf.dims())?;
-    let mut spectrum = fft2_forward_real(&padded, cache)?;
-    invert_spectrum(&mut spectrum, otf.as_array(), config, mode)?;
-    let restored = fft2_inverse_complex(&spectrum, cache)?;
-    let mut cropped = Array2::zeros((height, width));
-    for y in 0..height {
-        for x in 0..width {
-            cropped[[y, x]] = restored[[y, x]];
-        }
-    }
-    normalize_range(&cropped, config.range_policy)
-}
-
-fn restore_channel_regularized(
-    input: &Array2<f32>,
-    blur_transfer: &Array2<Complex32>,
-    regularizer_transfer: &Array2<Complex32>,
-    lambda: f32,
-    stabilization_floor: f32,
-    range_policy: RangePolicy,
-    cache: &mut PlanCache,
-) -> Result<Array2<f32>> {
-    if input.is_empty() {
-        return Err(Error::EmptyImage);
-    }
-    if input.iter().any(|value| !value.is_finite()) {
-        return Err(Error::NonFiniteInput);
-    }
-
-    let (height, width) = input.dim();
-    let padded = pad_to_dims(input, blur_transfer.dim())?;
-    let mut spectrum = fft2_forward_real(&padded, cache)?;
-    apply_regularized_inverse(
-        &mut spectrum,
-        blur_transfer,
-        regularizer_transfer,
-        lambda,
-        stabilization_floor,
-    )?;
-    let restored = fft2_inverse_complex(&spectrum, cache)?;
-
-    let mut cropped = Array2::zeros((height, width));
-    for y in 0..height {
-        for x in 0..width {
-            cropped[[y, x]] = restored[[y, x]];
+impl RegularizedInverseFilter<'_> {
+    /// Volumes hold more samples per PSF, so they need a weaker penalty.
+    fn default_lambda(&self, image: Dims) -> f32 {
+        match (is_volume(image), self.regularizer) {
+            (false, _) => 0.1,
+            (true, RegOperator::Image(RegOperator2D::Identity))
+            | (true, RegOperator::Volume(RegOperator3D::Identity)) => 0.003,
+            (true, _) => 0.001,
         }
     }
 
-    normalize_range(&cropped, range_policy)
-}
-
-fn invert_spectrum(
-    spectrum: &mut Array2<Complex32>,
-    transfer: &Array2<Complex32>,
-    config: &InverseFilter,
-    mode: Mode,
-) -> Result<()> {
-    if spectrum.dim() != transfer.dim() {
-        return Err(Error::DimensionMismatch);
-    }
-
-    for ((y, x), value) in spectrum.indexed_iter_mut() {
-        let h = transfer[[y, x]];
-        let restored = match mode {
-            Mode::Naive => divide_naive(*value, h)?,
-            Mode::Stabilized => divide_stabilized(*value, h, config.stabilization_floor)?,
-            Mode::Truncated => divide_truncated(
-                *value,
-                h,
-                config.stabilization_floor,
-                config.truncation_cutoff,
-            )?,
+    /// Prepare the filter once for the whole image.
+    fn build(&self, psf: &SpectralPsf<'_>, image: Dims) -> Result<Filter> {
+        let lambda = self.lambda.unwrap_or(self.default_lambda(image));
+        nonnegative(lambda)?;
+        positive(self.stabilization_floor)?;
+        let padding = self.padding.unwrap_or(
+            if self.regularizer.has_fixed_grid() || self.boundary == Some(Boundary::Periodic) {
+                Padding::None
+            } else {
+                Padding::Same
+            },
+        );
+        let support = if self.padding.is_none() && padding != Padding::None {
+            let penalty = if lambda > 0.0 {
+                self.regularizer.support()
+            } else {
+                [1; 3]
+            };
+            psf.support(image, penalty)
+        } else {
+            psf.dims
         };
-
-        if !restored.is_finite() {
-            return Err(Error::NonFiniteInput);
+        let grid = SpectralGrid::new(image, support, padding, self.boundary)?;
+        let floor = f64::from(self.stabilization_floor).powi(2);
+        let lambda = f64::from(lambda);
+        if psf.active == [1; 3]
+            && matches!(
+                self.regularizer,
+                RegOperator::Image(RegOperator2D::Identity)
+                    | RegOperator::Volume(RegOperator3D::Identity)
+            )
+        {
+            let filter = SpectralFilter::identity_blur(lambda.max(floor - 1.0));
+            return Ok(Filter { grid, filter });
         }
-        *value = restored;
+        let penalty = self.regularizer.power(&grid.plan)?;
+        let filter = grid.design(psf, |index, transfer| {
+            let denominator = transfer.norm_sqr() + lambda * penalty[index];
+            Ok(transfer.conj() / denominator.max(floor))
+        })?;
+        Ok(Filter { grid, filter })
     }
+}
 
+impl TikhonovInverseFilter {
+    /// Express Tikhonov damping as an identity penalty.
+    pub(crate) fn as_regularized(&self) -> RegularizedInverseFilter<'static> {
+        RegularizedInverseFilter {
+            lambda: self.lambda,
+            stabilization_floor: self.stabilization_floor,
+            padding: self.padding,
+            boundary: self.boundary,
+            range_policy: self.range_policy,
+            regularizer: RegOperator::Image(RegOperator2D::Identity),
+        }
+    }
+}
+
+/// A 2D image cannot use explicit depth padding.
+fn reject_volume_padding(padding: Padding) -> Result<()> {
+    if matches!(padding, Padding::Explicit3(..)) {
+        return Err(Error::InvalidParameter);
+    }
     Ok(())
 }
 
-fn apply_regularized_inverse(
-    spectrum: &mut Array2<Complex32>,
-    blur_transfer: &Array2<Complex32>,
-    regularizer_transfer: &Array2<Complex32>,
-    lambda: f32,
-    stabilization_floor: f32,
-) -> Result<()> {
-    if spectrum.dim() != blur_transfer.dim() || spectrum.dim() != regularizer_transfer.dim() {
-        return Err(Error::DimensionMismatch);
+/// Normalize the PSF and apply the selected direct inversion rule.
+fn invert_image(
+    image: &DynamicImage,
+    psf: &Kernel2D,
+    config: &InverseFilter,
+    mode: Mode,
+) -> Result<DynamicImage> {
+    let psf = SpectralPsf::new(psf.as_array())?;
+    filter_image(image, config.range_policy, |dims| {
+        config.build(&psf, dims, mode)
+    })
+}
+
+/// Check custom operator rank before applying a regularized image filter.
+fn regularize_image(
+    image: &DynamicImage,
+    psf: &Kernel2D,
+    config: &RegularizedInverseFilter<'_>,
+) -> Result<DynamicImage> {
+    if let Some(padding) = config.padding {
+        reject_volume_padding(padding)?;
     }
-    if !lambda.is_finite() || lambda < 0.0 {
+    if matches!(
+        config.regularizer,
+        RegOperator::Volume(RegOperator3D::CustomKernel(_) | RegOperator3D::CustomTransfer(_))
+    ) {
         return Err(Error::InvalidParameter);
     }
-    if !stabilization_floor.is_finite() || stabilization_floor <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-
-    let denom_floor = stabilization_floor * stabilization_floor;
-    for ((y, x), value) in spectrum.indexed_iter_mut() {
-        let h = blur_transfer[[y, x]];
-        let l = regularizer_transfer[[y, x]];
-        let denom = (h.norm_sqr() + lambda * l.norm_sqr()).max(denom_floor);
-        if !denom.is_finite() || denom <= 0.0 {
-            return Err(Error::InvalidParameter);
-        }
-
-        let restored = h.conj() * *value / denom;
-        if !restored.is_finite() {
-            return Err(Error::NonFiniteInput);
-        }
-        *value = restored;
-    }
-
-    Ok(())
+    let psf = SpectralPsf::new(psf.as_array())?;
+    filter_image(image, config.range_policy, |dims| config.build(&psf, dims))
 }
 
-fn divide_naive(value: Complex32, transfer: Complex32) -> Result<Complex32> {
-    if transfer.norm() <= f32::EPSILON {
-        return Err(Error::ConvergenceFailure);
-    }
-    Ok(value / transfer)
+/// Share a single transform plan and response between color channels.
+fn filter_image(
+    image: &DynamicImage,
+    range_policy: RangePolicy,
+    build: impl Fn(Dims) -> Result<Filter>,
+) -> Result<DynamicImage> {
+    let height = usize::try_from(image.height()).map_err(|_| Error::DimensionMismatch)?;
+    let width = usize::try_from(image.width()).map_err(|_| Error::DimensionMismatch)?;
+    let filter = build([1, height, width])?;
+    let output = Output::new(ChannelMode::Independent, range_policy);
+    let (restored, _) = restore_image(image, output, |channel| {
+        let values = filter.grid.filter(channel.values, &filter.filter)?;
+        Ok((values, closed_form_report()))
+    })?;
+    Ok(restored)
 }
 
-fn divide_stabilized(value: Complex32, transfer: Complex32, floor: f32) -> Result<Complex32> {
-    if !floor.is_finite() || floor <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
+#[cfg(test)]
+mod tests {
+    use ndarray::{Array3, array};
+    use num_complex::Complex32;
 
-    let magnitude = transfer.norm();
-    if magnitude <= floor {
-        return Ok(value / clamped_transfer(transfer, floor));
-    }
-    Ok(value / transfer)
-}
+    use super::{RegOperator3D, RegularizedInverseFilter, SpectralPsf};
+    use crate::{Kernel3D, Padding, Transfer3D};
 
-fn divide_truncated(
-    value: Complex32,
-    transfer: Complex32,
-    floor: f32,
-    cutoff: f32,
-) -> Result<Complex32> {
-    if !cutoff.is_finite() || cutoff < 0.0 {
-        return Err(Error::InvalidParameter);
-    }
+    #[test]
+    fn volume_penalties_include_the_axial_frequency() {
+        let dims = [4, 1, 1];
+        let delta = array![[[1.0]]];
+        let psf = SpectralPsf::new(&delta).unwrap();
+        let difference = Kernel3D::new(array![[[1.0]], [[-1.0]]]).unwrap();
+        let transfer = Transfer3D::new(Array3::from_elem(dims, Complex32::new(2.0, 0.0))).unwrap();
 
-    let magnitude = transfer.norm();
-    if magnitude < cutoff {
-        return Ok(Complex32::new(0.0, 0.0));
-    }
-
-    if magnitude <= floor {
-        return Ok(value / clamped_transfer(transfer, floor));
-    }
-
-    Ok(value / transfer)
-}
-
-fn clamped_transfer(transfer: Complex32, floor: f32) -> Complex32 {
-    let magnitude = transfer.norm();
-    if magnitude <= f32::EPSILON {
-        return Complex32::new(floor, 0.0);
-    }
-    transfer * (floor / magnitude)
-}
-
-fn pad_to_dims(input: &Array2<f32>, dims: (usize, usize)) -> Result<Array2<f32>> {
-    let (height, width) = input.dim();
-    let (target_h, target_w) = dims;
-    if target_h < height || target_w < width {
-        return Err(Error::DimensionMismatch);
-    }
-
-    let mut padded = Array2::zeros((target_h, target_w));
-    for y in 0..height {
-        for x in 0..width {
-            padded[[y, x]] = input[[y, x]];
-        }
-    }
-    Ok(padded)
-}
-
-fn resolve_fft_dims(
-    image_dims: (usize, usize),
-    psf_dims: (usize, usize),
-    padding: Padding,
-) -> Result<(usize, usize)> {
-    let (image_h, image_w) = image_dims;
-    let (psf_h, psf_w) = psf_dims;
-    if image_h == 0 || image_w == 0 || psf_h == 0 || psf_w == 0 {
-        return Err(Error::InvalidParameter);
-    }
-
-    let minimal_h = image_h
-        .checked_add(psf_h)
-        .and_then(|value| value.checked_sub(1))
-        .ok_or(Error::InvalidParameter)?;
-    let minimal_w = image_w
-        .checked_add(psf_w)
-        .and_then(|value| value.checked_sub(1))
-        .ok_or(Error::InvalidParameter)?;
-
-    match padding {
-        Padding::None | Padding::Same => Ok((image_h, image_w)),
-        Padding::Minimal => Ok((minimal_h, minimal_w)),
-        Padding::NextFastLen => Ok((next_fast_len(minimal_h), next_fast_len(minimal_w))),
-        Padding::Explicit2(height, width) => {
-            if height == 0 || width == 0 {
-                return Err(Error::InvalidParameter);
+        // Alternating slices contain only DC and the axial Nyquist frequency.
+        for (operator, power) in [
+            (RegOperator3D::Identity, 1.0),
+            (RegOperator3D::Gradient, 4.0),
+            (RegOperator3D::Laplacian, 16.0),
+            (RegOperator3D::CustomKernel(&difference), 4.0),
+            (RegOperator3D::CustomTransfer(&transfer), 4.0),
+        ] {
+            let config = RegularizedInverseFilter::new()
+                .regularizer_3d(operator)
+                .lambda(0.25)
+                .padding(Padding::None);
+            let filter = config.build(&psf, dims).unwrap();
+            let result = filter
+                .grid
+                .filter(&[1.0, 3.0, 1.0, 3.0], &filter.filter)
+                .unwrap();
+            let gain = 1.0_f64 / (1.0 + 0.25 * power);
+            for (sample, sign) in result.iter().zip([-1.0, 1.0, -1.0, 1.0]) {
+                assert!((sample - (2.0 + sign * gain)).abs() < 1e-14);
             }
-            if height < image_h || width < image_w || height < psf_h || width < psf_w {
-                return Err(Error::DimensionMismatch);
-            }
-            Ok((height, width))
         }
-        Padding::Explicit3(_, _, _) => Err(Error::InvalidParameter),
     }
-}
-
-fn validate_config(config: &InverseFilter) -> Result<()> {
-    if !config.stabilization_floor.is_finite() || config.stabilization_floor <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    if !config.truncation_cutoff.is_finite() || config.truncation_cutoff < 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    if let Padding::Explicit3(_, _, _) = config.padding {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn validate_regularized_config(config: &RegularizedInverseFilter<'_>) -> Result<()> {
-    if !config.lambda.is_finite() || config.lambda < 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    if !config.stabilization_floor.is_finite() || config.stabilization_floor <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    if let Padding::Explicit3(_, _, _) = config.padding {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
-}
-
-fn validate_tikhonov_config(config: &TikhonovInverseFilter) -> Result<()> {
-    if !config.lambda.is_finite() || config.lambda < 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    if !config.stabilization_floor.is_finite() || config.stabilization_floor <= 0.0 {
-        return Err(Error::InvalidParameter);
-    }
-    if let Padding::Explicit3(_, _, _) = config.padding {
-        return Err(Error::InvalidParameter);
-    }
-    Ok(())
 }

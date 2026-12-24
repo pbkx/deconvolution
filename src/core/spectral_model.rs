@@ -86,17 +86,13 @@ impl SpectrumFit {
         self.amplitude * (-self.exponent * sample.log_frequency).exp()
     }
 
-    /// Noise-to-signal ratio of every bin of a transform with size `dims`.
+    /// Evaluate the fitted noise-to-signal ratio at a row-major frequency.
     ///
-    /// The mean of the image has no prior variance limit, so its ratio is zero.
-    pub(crate) fn noise_to_signal(&self, dims: Dims) -> Vec<f32> {
+    /// Compute only the bins requested by the packed transform. The mean has
+    /// no prior variance limit, so its ratio is zero.
+    pub(crate) fn noise_to_signal(&self, dims: Dims) -> impl Fn(usize) -> f64 {
         let scale = 10.0_f64.powf(self.log_ratio);
-        (0..dims[0] * dims[1] * dims[2])
-            .map(|index| {
-                let ratio = scale * squared_frequency(index, dims).powf(0.5 * self.exponent);
-                ratio.min(f64::from(f32::MAX)) as f32
-            })
-            .collect()
+        move |index| scale * squared_frequency(index, dims).powf(0.5 * self.exponent)
     }
 }
 
@@ -375,12 +371,25 @@ impl ExponentSearch {
     /// Try both neighbors, then move to the better one or halve the step.
     pub(crate) fn advance(&mut self, spectrum: &ObservedSpectrum, transfer: &[f64]) {
         let center = self.best;
-        for offset in [-self.step, self.step] {
+        let trial = |offset: f64| {
             let exponent = (center.exponent + offset).clamp(EXPONENT_RANGE.0, EXPONENT_RANGE.1);
             if exponent == center.exponent {
-                continue;
+                center
+            } else {
+                spectrum.fit_exponent(transfer, exponent, Some(center.log_ratio))
             }
-            let candidate = spectrum.fit_exponent(transfer, exponent, Some(center.log_ratio));
+        };
+        // The likelihood searches are independent. Keep the comparison order
+        // fixed so that enabling parallel execution cannot change a tie.
+        #[cfg(feature = "rayon")]
+        let (low, high) = if transfer.len() >= 1024 {
+            rayon::join(|| trial(-self.step), || trial(self.step))
+        } else {
+            (trial(-self.step), trial(self.step))
+        };
+        #[cfg(not(feature = "rayon"))]
+        let (low, high) = (trial(-self.step), trial(self.step));
+        for candidate in [low, high] {
             if candidate.score < self.best.score {
                 self.best = candidate;
             }
@@ -567,7 +576,7 @@ mod tests {
             assert!(fit.score.is_finite() && variance.is_finite() && variance > 0.);
             assert!(residual > 0. && residual <= variance);
             let nsr = spectrum.optimal_nsr(&h, &fit);
-            let ratios = fit.noise_to_signal(dims);
+            let ratios: Vec<_> = (0..values.len()).map(fit.noise_to_signal(dims)).collect();
             assert_eq!(ratios.len(), values.len());
             assert_eq!(ratios[0], 0.);
             assert!(ratios[1..].iter().all(|&r| r.is_finite() && r > 0.));

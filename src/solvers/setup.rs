@@ -183,6 +183,30 @@ fn gray_level_step(values: &[f32]) -> Option<f64> {
     None
 }
 
+/// Smallest centered view that contains every nonzero tap at its original lag.
+/// Padding added for storage must not change the estimated scene or FFT grid.
+pub(crate) fn psf_support(values: &[f32], dims: Dims) -> Result<ArrayView3<'_, f32>> {
+    let mut view = ArrayView3::from_shape(dims, values).map_err(|_| Error::DimensionMismatch)?;
+    for axis in [Axis(0), Axis(1), Axis(2)] {
+        let size = view.len_of(axis);
+        let center = size / 2;
+        let nonzero = |plane: ndarray::ArrayView2<'_, f32>| plane.iter().any(|&v| v != 0.0);
+        let first = view
+            .axis_iter(axis)
+            .position(nonzero)
+            .ok_or(Error::InvalidPsf)?;
+        let last = view
+            .axis_iter(axis)
+            .rposition(nonzero)
+            .ok_or(Error::InvalidPsf)?;
+        // A lag of -k needs at least 2k samples, +k needs 2k + 1.
+        let len = (2 * center.saturating_sub(first)).max(2 * last.saturating_sub(center) + 1);
+        let start = center - len / 2;
+        view.slice_axis_inplace(axis, Slice::from(start..start + len));
+    }
+    Ok(view)
+}
+
 /// Row-major PSF samples normalized to unit sum.
 #[derive(Debug, Clone)]
 pub(crate) struct UnitPsf {
@@ -227,25 +251,7 @@ impl UnitPsf {
     /// Discard outer zero planes before allocating an estimated scene. Keep
     /// the displacement of every nonzero tap relative to the discrete origin.
     pub(crate) fn trim_padding(&mut self) -> Result<()> {
-        let mut view = ArrayView3::from_shape(self.dims, &self.values)
-            .map_err(|_| Error::DimensionMismatch)?;
-        for axis in [Axis(0), Axis(1), Axis(2)] {
-            let size = view.len_of(axis);
-            let center = size / 2;
-            let nonzero = |plane: ndarray::ArrayView2<'_, f32>| plane.iter().any(|&v| v != 0.0);
-            let first = view
-                .axis_iter(axis)
-                .position(nonzero)
-                .ok_or(Error::InvalidPsf)?;
-            let last = view
-                .axis_iter(axis)
-                .rposition(nonzero)
-                .ok_or(Error::InvalidPsf)?;
-            // A lag of -k needs at least 2k samples, +k needs 2k + 1.
-            let len = (2 * center.saturating_sub(first)).max(2 * last.saturating_sub(center) + 1);
-            let start = center - len / 2;
-            view.slice_axis_inplace(axis, Slice::from(start..start + len));
-        }
+        let view = psf_support(&self.values, self.dims)?;
         if view.len() != self.values.len() {
             self.dims.copy_from_slice(view.shape());
             self.values = view.iter().copied().collect();

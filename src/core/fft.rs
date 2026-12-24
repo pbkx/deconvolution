@@ -32,7 +32,7 @@ const ZERO: Complex64 = Complex64::new(0.0, 0.0);
 /// Products of spectra from the same plan are valid element by element.
 pub(crate) struct RealFft {
     /// Untransformed grid dimensions.
-    dims: Dims,
+    pub(crate) dims: Dims,
     /// Number of nonredundant complex samples in a transformed row.
     half: usize,
     /// Forward transform along the width.
@@ -82,6 +82,16 @@ impl RealFft {
     /// Number of complex samples in the packed spectrum.
     pub(crate) fn spectrum_len(&self) -> usize {
         self.dims[0] * self.dims[1] * self.half
+    }
+
+    /// Depth, height, and width index of one packed sample.
+    pub(crate) fn frequency(&self, index: usize) -> Dims {
+        let [depth, height, _] = self.dims;
+        if depth == 1 {
+            return [0, index % height, index / height];
+        }
+        let line = index / depth;
+        [index % depth, line / self.half, line % self.half]
     }
 
     /// Transform `workspace.real` into `workspace.spectrum`, destroying `real`.
@@ -525,6 +535,35 @@ mod tests {
             plan.inverse(&mut workspace);
             for (a, b) in input.iter().zip(&workspace.real) {
                 assert!((a - b).abs() < 1e-12, "dims={dims:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_samples_know_their_frequency() {
+        for dims in [
+            [1, 1, 1],
+            [1, 6, 8],
+            [1, 7, 9],
+            [4, 5, 6],
+            [3, 1, 7],
+            [5, 3, 1],
+        ] {
+            let [depth, height, width] = dims;
+            let input =
+                Array3::from_shape_fn(dims, |(z, y, x)| pattern((z * height + y) * width + x));
+            let full = fft_forward_real(&input).unwrap();
+            let plan = RealFft::new(dims).unwrap();
+            let mut workspace = FftWorkspace {
+                real: input.iter().copied().map(f64::from).collect(),
+                ..FftWorkspace::default()
+            };
+            plan.forward(&mut workspace);
+            assert_eq!(workspace.spectrum.len(), depth * height * (width / 2 + 1));
+            for (index, value) in workspace.spectrum.iter().enumerate() {
+                let expected = full[plan.frequency(index)];
+                assert!((value.re - f64::from(expected.re)).abs() < 1e-5);
+                assert!((value.im - f64::from(expected.im)).abs() < 1e-5);
             }
         }
     }

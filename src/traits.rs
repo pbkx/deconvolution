@@ -21,14 +21,21 @@ pub enum Boundary {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// FFT padding policy for spectral deconvolution.
+///
+/// The restored frame always has the input dimensions. With no padding
+/// policy supplied, filters size the extension from the nonzero PSF support
+/// and the spatial extent of the regularizer or fitted spectrum. Selecting a
+/// policy explicitly uses the supplied PSF dimensions and leaves single-tap
+/// axes unchanged unless an explicit size extends them. Explicit sizes
+/// must contain the entire input frame.
 pub enum Padding {
-    /// Keep the original image or volume dimensions.
+    /// Keep the input grid. The transform wraps around and ignores the boundary rule.
     None,
-    /// Pad enough to return an output with the original dimensions.
+    /// Add twice the kernel length minus two, then round up to a fast FFT length.
     Same,
-    /// Pad to the minimal linear-convolution extent.
+    /// Pad to the linear-convolution extent, `input + kernel - 1`.
     Minimal,
-    /// Pad each axis to a fast FFT length at least as large as the minimal extent.
+    /// Round each extended axis up from the minimal extent to a fast FFT length.
     NextFastLen,
     /// Pad a 2D operation to `(height, width)`.
     Explicit2(usize, usize),
@@ -45,7 +52,7 @@ pub enum ChannelMode {
     LumaOnly,
     /// Restore color channels while copying alpha unchanged.
     IgnoreAlpha,
-    /// Restore premultiplied color and alpha together.
+    /// Restore premultiplied color and retain the original alpha channel.
     PremultipliedAlpha,
 }
 

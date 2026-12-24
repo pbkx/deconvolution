@@ -163,7 +163,13 @@ Optical and microscopy models:
 
 #### Spectral and inverse filters
 
-Frequency-domain restoration.
+By default, `wiener` estimates the noise and image spectrum. Set
+`Wiener::nsr` to use a fixed ratio. The filters normalize the PSF to unit
+sum and leave the image mean out of the penalty.
+
+Wiener and regularized inverse filters estimate the surroundings of the
+frame unless you specify a boundary. Use `Padding::None` for periodic data.
+Direct inverse filters use that grid by default.
 
 - `naive_inverse_filter`
 - `inverse_filter`

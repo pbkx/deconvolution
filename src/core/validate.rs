@@ -6,8 +6,8 @@ use super::grid::{Dims, dims3};
 use crate::{Error, Result};
 
 /// Reject buffers that contain `NaN` or infinite samples.
-pub(crate) fn finite(values: &[f32]) -> Result<()> {
-    if values.iter().any(|value| !value.is_finite()) {
+pub(crate) fn finite(values: &[impl Copy + Into<f64>]) -> Result<()> {
+    if values.iter().any(|&value| !value.into().is_finite()) {
         return Err(Error::NonFiniteInput);
     }
     Ok(())
