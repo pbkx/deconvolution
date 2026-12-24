@@ -64,17 +64,17 @@ pub(crate) fn sum(values: &[f32]) -> f64 {
 }
 
 /// Squared Euclidean norm.
-pub(crate) fn sum_squares(values: &[f32]) -> f64 {
-    values.iter().map(|&v| f64::from(v) * f64::from(v)).sum()
+pub(crate) fn sum_squares(values: &[impl Copy + Into<f64>]) -> f64 {
+    values.iter().map(|&v| v.into().powi(2)).sum()
 }
 
 /// Inner product of two equal-length buffers.
-pub(crate) fn dot(left: &[f32], right: &[f32]) -> f64 {
+pub(crate) fn dot(left: &[impl Copy + Into<f64>], right: &[impl Copy + Into<f64>]) -> f64 {
     debug_assert_eq!(left.len(), right.len());
     compensated_sum(
         left.iter()
             .zip(right)
-            .map(|(a, b)| f64::from(*a) * f64::from(*b)),
+            .map(|(a, b)| (*a).into() * (*b).into()),
     )
 }
 
@@ -105,13 +105,13 @@ pub(crate) fn add_scaled(target: &mut [f32], scale: f32, direction: &[f32]) {
 }
 
 /// Relative update norm, defined as one when changing from an all-zero estimate.
-pub(crate) fn relative_change(next: &[f32], previous: &[f32]) -> Result<f64> {
+pub(crate) fn relative_change<T: Copy + Into<f64>>(next: &[T], previous: &[T]) -> Result<f64> {
     if next.len() != previous.len() {
         return Err(Error::DimensionMismatch);
     }
     let (mut change, mut scale) = (0.0_f64, 0.0_f64);
     for (a, b) in next.iter().zip(previous) {
-        let (a, b) = (f64::from(*a), f64::from(*b));
+        let (a, b) = ((*a).into(), (*b).into());
         change += (a - b) * (a - b);
         scale += b * b;
     }

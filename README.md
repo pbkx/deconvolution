@@ -208,7 +208,18 @@ Configuration types:
 
 #### Iterative least-squares methods
 
-Residual-update restoration.
+The least-squares solvers below accept `boundary` and `noise_sigma` in
+their configurations. By default they estimate the surrounding scene and
+stop when the residual reaches the level predicted by the noise model.
+Setting `iterations(n)` disables automatic noise stopping. A supplied noise
+level, in sample units, or a relative update tolerance can still stop a run
+early. A starting estimate that meets the noise target takes zero updates.
+
+Landweber, NNLS and BVLS allow 100 updates by default. The other methods
+allow 40, except Van Cittert, which uses replicated borders, the measured
+noise level and a limit of 10 because it can strongly amplify noise.
+Tikhonov-Miller and ICTM use conjugate gradients with a squared Laplacian
+penalty. Setting their step size selects fixed-step gradient descent.
 
 - `landweber`
 - `van_cittert`
@@ -224,7 +235,8 @@ Configuration types:
 
 #### Constrained solvers
 
-Bound-aware restoration.
+NNLS enforces nonnegative samples. BVLS also limits integer images to
+their white level by default. Floating-point data has no default upper bound.
 
 - `nnls`
 - `bvls`
@@ -236,7 +248,9 @@ Configuration types:
 
 #### Sparse and proximal methods
 
-Proximal-gradient restoration.
+ISTA and FISTA use a default sparsity weight of `0.1 / 255` times the
+integer white level or the peak magnitude of floating-point samples. In
+the Haar basis, an unpaired sample remains an average along its axis.
 
 - `ista`
 - `fista`
@@ -249,7 +263,9 @@ Configuration and model types:
 
 #### Krylov and advanced iterative methods
 
-Scientific imaging solvers.
+MRNSD and WPL require nonnegative PSFs. HyBR fits a Tikhonov weight
+to the spectrum and reports it in `SolveReport::estimated_nsr`. Use
+`lambda` to supply the weight or `automatic_lambda` to restore the default.
 
 - `mrnsd`
 - `cgls`

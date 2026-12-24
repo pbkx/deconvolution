@@ -12,11 +12,12 @@ pub(crate) fn laplacian_norm(dims: Dims) -> f64 {
 /// Apply the graph Laplacian `-(d2/dx2 + d2/dy2 + d2/dz2)`.
 ///
 /// It equals `G'G` for the forward-difference gradient `G`, is symmetric, and
-/// maps constants to zero.
-pub(crate) fn negative_laplacian(input: &[f32], dims: Dims) -> Vec<f32> {
+/// maps constants to zero. Keep both applications in double precision when
+/// differentiating the squared Laplacian penalty.
+pub(crate) fn negative_laplacian(input: &[impl Copy + Into<f64> + Sync], dims: Dims) -> Vec<f64> {
     let mut output = vec![0.0; input.len()];
     for_each_sample(&mut output, dims, |index, position| {
-        let step = |other: usize| f64::from(input[index]) - f64::from(input[other]);
+        let step = |other: usize| input[index].into() - input[other].into();
         let mut sum = Accumulator::default();
         for (axis, stride) in strides(dims).into_iter().enumerate() {
             if position[axis] > 0 {
@@ -26,7 +27,7 @@ pub(crate) fn negative_laplacian(input: &[f32], dims: Dims) -> Vec<f32> {
                 sum.add(step(index + stride));
             }
         }
-        sum.total() as f32
+        sum.total()
     });
     output
 }

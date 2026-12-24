@@ -309,6 +309,22 @@ impl Convolution {
             .collect()
     }
 
+    /// Find empty rows even for signed kernels, where a zero row sum may
+    /// also result from cancellation. A nonzero central tap reaches every row.
+    pub(crate) fn empty_rows(&self, kernel: &[f32]) -> Vec<usize> {
+        let [d, h, w] = self.kernel;
+        let center = (d / 2 * h + h / 2) * w + w / 2;
+        if self.boundary != Some(Boundary::Zero) || kernel[center] != 0.0 {
+            return Vec::new();
+        }
+        self.unreachable_rows(&self.absolute_column_sums(kernel, |weight| weight))
+    }
+
+    /// Extension rule used when planning the convolution.
+    pub(crate) fn boundary(&self) -> Option<Boundary> {
+        self.boundary
+    }
+
     /// Size of the scene that solvers estimate.
     pub(crate) fn input_dims(&self) -> Dims {
         self.input
@@ -375,14 +391,14 @@ impl Convolution {
     }
 
     /// Keep the full convolution result for normalization and blending.
-    pub(crate) fn apply_f64(&self, input: &[f32]) -> Vec<f64> {
+    pub(crate) fn apply_f64(&self, input: &[impl Copy + Into<f64> + Sync]) -> Vec<f64> {
         self.apply_with(input, |value| value)
     }
 
     /// Convert only after summing all taps, just as in the transpose.
     fn apply_with<T: Default + Clone + Send>(
         &self,
-        input: &[f32],
+        input: &[impl Copy + Into<f64> + Sync],
         cast: impl Fn(f64) -> T + Sync + Send,
     ) -> Vec<T> {
         debug_assert_eq!(input.len(), self.input_len());
@@ -419,7 +435,10 @@ impl Convolution {
 
     /// Keep the transpose in working precision until a solver has divided
     /// by the exposure. Repeated border samples can exceed the sample range.
-    pub(crate) fn adjoint_f64(&self, input: &[f32]) -> Vec<f64> {
+    pub(crate) fn adjoint_f64(
+        &self,
+        input: &[impl Copy + Into<f64> + PartialEq + Sync],
+    ) -> Vec<f64> {
         self.adjoint_with(input, |value| value)
     }
 

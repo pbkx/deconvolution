@@ -6,12 +6,13 @@ use ndarray::{Array, Dimension};
 use crate::core::channels::{Channel, Output, restore_array, restore_image};
 use crate::core::conv::Convolution;
 use crate::core::grid::{Dims, dims3};
+use crate::core::ops::peak;
 use crate::solvers::setup::UnitPsf;
 use crate::{Boundary, Error, Kernel2D, Result, SolveReport};
 
 /// Solver configuration for restoration with a known PSF.
 pub(crate) trait KnownPsf {
-    /// Poisson likelihoods are only defined for nonnegative blur.
+    /// Whether the model or its exposure correction requires nonnegative taps.
     const NONNEGATIVE_PSF: bool = false;
 
     /// Check settings independently of the image dimensions.
@@ -71,13 +72,17 @@ fn unit_psf<C: KnownPsf, D: Dimension>(psf: &Array<f32, D>) -> Result<UnitPsf> {
         return Err(Error::InvalidPsf);
     }
     let mut kernel = UnitPsf::new(psf)?;
-    if C::NONNEGATIVE_PSF {
-        kernel.trim_padding()?;
-    }
+    // Empty planes must not enlarge the scene over which penalties act.
+    kernel.trim_padding()?;
     Ok(kernel)
 }
 
 /// Whether samples have neighbors along the optical axis.
 pub(crate) fn is_volume(dims: Dims) -> bool {
     dims[0] > 1
+}
+
+/// White level of integer images, or the peak magnitude of floating-point data.
+pub(crate) fn intensity_scale(channel: Channel<'_>) -> f32 {
+    channel.sample_max.unwrap_or_else(|| peak(channel.values))
 }

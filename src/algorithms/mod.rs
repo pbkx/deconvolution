@@ -11,7 +11,6 @@ mod rl;
 mod wiener;
 
 pub use constrained::{Bvls, Nnls, bvls, bvls_with, nnls, nnls_with};
-pub(crate) use constrained::{bvls_array2_with, nnls_array2_with};
 pub use inverse::{
     InverseFilter, RegularizedInverseFilter, TikhonovInverseFilter, inverse_filter,
     inverse_filter_with, naive_inverse_filter, naive_inverse_filter_with,
@@ -22,16 +21,11 @@ pub use iterative::{
     Ictm, Landweber, TikhonovMiller, VanCittert, ictm, ictm_with, landweber, landweber_with,
     tikhonov_miller, tikhonov_miller_with, van_cittert, van_cittert_with,
 };
-pub(crate) use iterative::{
-    ictm_array2_with, landweber_array2_with, tikhonov_miller_array2_with, van_cittert_array2_with,
-};
 pub use krylov::{
     Cgls, Hybr, Mrnsd, Wpl, cgls, cgls_with, hybr, hybr_with, mrnsd, mrnsd_with, wpl, wpl_with,
 };
-pub(crate) use krylov::{cgls_array2_with, hybr_array2_with, mrnsd_array2_with, wpl_array2_with};
 pub use mle::{Cmle, Gmle, Qmle, cmle, cmle_with, gmle, gmle_with, qmle, qmle_with};
 pub use proximal::{Fista, Ista, SparseBasis, fista, fista_with, ista, ista_with};
-pub(crate) use proximal::{fista_array2_with, ista_array2_with};
 pub use rl::{
     RichardsonLucy, RichardsonLucyTv, damped_richardson_lucy, damped_richardson_lucy_with,
     richardson_lucy, richardson_lucy_tv, richardson_lucy_tv_with, richardson_lucy_with,
@@ -56,6 +50,18 @@ macro_rules! array_entry_points {
 }
 
 array_entry_points! {
+    landweber_array2_with: Array2, Kernel2D, Landweber;
+    van_cittert_array2_with: Array2, Kernel2D, VanCittert;
+    tikhonov_miller_array2_with: Array2, Kernel2D, TikhonovMiller;
+    ictm_array2_with: Array2, Kernel2D, Ictm;
+    nnls_array2_with: Array2, Kernel2D, Nnls;
+    bvls_array2_with: Array2, Kernel2D, Bvls;
+    ista_array2_with: Array2, Kernel2D, Ista;
+    fista_array2_with: Array2, Kernel2D, Fista;
+    mrnsd_array2_with: Array2, Kernel2D, Mrnsd;
+    cgls_array2_with: Array2, Kernel2D, Cgls;
+    wpl_array2_with: Array2, Kernel2D, Wpl;
+    hybr_array2_with: Array2, Kernel2D, Hybr;
     richardson_lucy_array2_with: Array2, Kernel2D, RichardsonLucy;
     richardson_lucy_array3_with: Array3, Kernel3D, RichardsonLucy;
     richardson_lucy_tv_array2_with: Array2, Kernel2D, RichardsonLucyTv;
