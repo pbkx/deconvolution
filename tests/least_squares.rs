@@ -246,11 +246,11 @@ fn hybrid_weight_can_be_overridden_and_reestimated() {
 }
 
 #[test]
-fn wpl_does_not_amplify_roundoff_in_unobserved_pixels() {
-    // Every tap shifts the source down or right, so no sample sees the
-    // bottom-right corner. Even the smallest floor must leave it at its start.
+fn wpl_does_not_amplify_roundoff_in_weakly_exposed_pixels() {
+    // Every strong tap shifts the source down or right. The bottom-right
+    // corner is visible only through the optional weak central tap.
     let image = Array2::from_shape_fn((59, 67), |(y, x)| ((y * 23 + x * 13) % 19) as f32 / 19.0);
-    let psf = Array2::from_shape_fn((31, 31), |(y, x)| {
+    let mut psf = Array2::from_shape_fn((31, 31), |(y, x)| {
         if y + x > 31 && y < 30 && x < 30 {
             1.0
         } else {
@@ -260,11 +260,14 @@ fn wpl_does_not_amplify_roundoff_in_unobserved_pixels() {
     let config = Wpl::new()
         .iterations(6)
         .precondition_epsilon(f32::from_bits(1));
-    let (restored, report) = known_psf::wpl_with(&image, &psf, &config).unwrap();
-    for (y, x) in [(58, 66), (57, 66), (58, 65)] {
-        assert_eq!(restored[[y, x]], image[[y, x]]);
+    for tap in [0.0, 1e-6] {
+        psf[[15, 15]] = tap;
+        let (restored, report) = known_psf::wpl_with(&image, &psf, &config).unwrap();
+        for (y, x) in [(58, 66), (57, 66), (58, 65)] {
+            assert_eq!(restored[[y, x]], image[[y, x]]);
+        }
+        assert!(is_nonincreasing(&report.objective_history));
     }
-    assert!(is_nonincreasing(&report.objective_history));
 }
 
 #[test]

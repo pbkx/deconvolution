@@ -270,6 +270,8 @@ impl Cgls {
 ///
 /// The PSF must be nonnegative and have a positive sum. The default
 /// preconditioner adds 0.001 to each diagonal entry before division.
+/// Scene samples with less than `1e-7` of the peak exposure (`A' 1`) retain
+/// their starting values to avoid amplifying roundoff at the border.
 ///
 /// By default, stop at the estimated residual of the best linear restoration
 /// or after 40 updates. [`Self::iterations`] selects a fixed count.

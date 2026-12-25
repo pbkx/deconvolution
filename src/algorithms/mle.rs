@@ -26,6 +26,8 @@ const ROUGHNESS_SCALE: f64 = 0.5;
 /// [`Self::snr`]. The default limit is 100 iterations. Negative samples
 /// count as zero in all three likelihood solvers. If the initial estimate
 /// meets the target, the report contains zero iterations and empty histories.
+/// All three solvers treat scene samples with less than `1e-7` of the peak
+/// sensitivity as unobserved to avoid amplifying roundoff at the border.
 pub struct Cmle {
     /// Explicit update limit, disabling automatic noise estimation for stopping.
     iterations: Option<usize>,

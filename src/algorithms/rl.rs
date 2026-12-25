@@ -22,8 +22,9 @@ const DEFAULT_DAMPING: f32 = 0.1;
 ///
 /// The solver maximizes the likelihood of `y ~ Poisson(A x + background)`,
 /// where `A` blurs `x` with the PSF and extends it past the image border
-/// according to [`Self::boundary`]. Every update is normalized by the
-/// sensitivity `A' 1`, so border pixels are treated like interior ones.
+/// according to [`Self::boundary`]. Updates are normalized by the sensitivity
+/// `A' 1`. Scene samples below `1e-7` of the peak sensitivity are treated as
+/// unobserved to avoid amplifying roundoff at the border.
 ///
 /// By default the solver stops at the measured noise level, after at most 100
 /// iterations, and estimates the light around the frame. It keeps history.
@@ -33,9 +34,9 @@ const DEFAULT_DAMPING: f32 = 0.1;
 /// The objective history contains the generalized Kullback-Leibler divergence
 /// after each update. The initial estimate can already meet the noise target,
 /// in which case the report has zero iterations and empty histories.
-/// When a positive count has exactly zero predicted light, the diagnostic
-/// uses [`Self::filter_epsilon`] to report a finite value. Observations that
-/// no PSF tap can reach under [`Boundary::Zero`] cannot drive an update.
+/// When a positive count has exactly zero predicted light, it contributes
+/// no update. The diagnostic uses [`Self::filter_epsilon`] to report a finite
+/// value. This can occur under [`Boundary::Zero`] or through FFT roundoff.
 ///
 /// # Examples
 ///

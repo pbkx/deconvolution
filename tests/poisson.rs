@@ -8,11 +8,11 @@ use deconvolution::iterative::{
 };
 use deconvolution::nd::{known_psf, microscopy as volume};
 use deconvolution::optimization::{Cmle, Gmle, Qmle, cmle_with, gmle_with, qmle_with};
-use deconvolution::psf::basic::{box2d, gaussian2d, motion_linear};
-use deconvolution::simulate::blur::blur_with;
+use deconvolution::psf::basic::{box2d, gaussian2d, gaussian3d, motion_linear};
+use deconvolution::simulate::blur::{blur_3d, blur_with};
 use deconvolution::simulate::noise::add_poisson_noise;
 use deconvolution::{Boundary, Error, InitialEstimate, StopReason};
-use ndarray::{Array2, Axis, array};
+use ndarray::{Array2, Array3, Axis, array};
 
 #[test]
 fn poisson_solvers_run_all_iterations_on_integer_images() {
@@ -234,6 +234,49 @@ fn even_a_weakly_exposed_pixel_receives_its_update() {
         .initial_estimate(InitialEstimate::Flat);
     let (result, _) = known_psf::richardson_lucy_with(&image, &psf, &config).unwrap();
     assert!((result[[0, 0]] - 2.).abs() < 1e-6);
+}
+
+#[test]
+fn a_weak_row_still_updates_a_well_exposed_column() {
+    // Only the first scene sample has negligible exposure. Both observations
+    // see the second sample, even though one sees it through a very weak tap.
+    let image = array![[2.0_f32, 1.0]];
+    let psf = array![[1.0, 1e-8]];
+    let config = RichardsonLucy::new()
+        .iterations(1)
+        .boundary(Boundary::Zero)
+        .initial_estimate(InitialEstimate::Flat);
+    let (result, _) = known_psf::richardson_lucy_with(&image, &psf, &config).unwrap();
+    assert_eq!(result[[0, 0]], 1.5);
+    assert!((result[[0, 1]] - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn fft_roundoff_on_a_black_background_does_not_swamp_a_point_source() {
+    let mut scene = Array2::zeros((63, 65));
+    scene[[31, 32]] = 1.0;
+    let psf = gaussian2d((15, 15), 1.0).unwrap();
+    let data = blur_with(&scene, &psf, Boundary::Periodic).unwrap();
+    let config = RichardsonLucy::new().iterations(10);
+    let (result, report) = known_psf::richardson_lucy_with(&data, psf.as_array(), &config).unwrap();
+    assert_eq!(report.iterations, 10);
+    assert!(result[[31, 32]] > data[[31, 32]]);
+    assert!((result.sum() - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn cmle_stays_finite_with_faint_gaussian_tails_on_a_volume() {
+    let mut scene = Array3::zeros((7, 16, 19));
+    scene[[0, 2, 5]] = 1.0;
+    scene[[5, 9, 12]] = 0.2;
+    let psf = gaussian3d((9, 13, 13), 0.8).unwrap();
+    let data = blur_3d(&scene, &psf).unwrap();
+    let config = Cmle::new().iterations(20);
+    let (result, report) = volume::cmle_with(&data, psf.as_array(), &config).unwrap();
+    assert_eq!(report.iterations, 20);
+    assert!(is_nonincreasing(&report.objective_history));
+    assert!(result.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert!(result[[5, 9, 12]] > data[[5, 9, 12]]);
 }
 
 #[test]

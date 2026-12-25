@@ -302,6 +302,20 @@ pub(crate) fn normalization_divisor(values: &[f32]) -> Result<f64> {
     Ok(total)
 }
 
+/// Exclude weakly exposed scene samples before dividing by sensitivity.
+///
+/// Use the peak of the visible column sums so that a uniformly weak signal
+/// still receives an update. Smaller divisors would amplify FFT roundoff.
+pub(crate) fn mask_weak_exposure(sensitivity: &mut [f64]) {
+    let peak = sensitivity.iter().copied().fold(0.0, f64::max);
+    let cutoff = 1e-7 * peak;
+    for weight in sensitivity {
+        if *weight < cutoff {
+            *weight = 0.0;
+        }
+    }
+}
+
 /// Observation correlated with the PSF and corrected for border exposure.
 pub(crate) fn backprojection(
     signal: &[f32],
@@ -385,8 +399,8 @@ mod tests {
     use ndarray::{Array2, array};
 
     use super::{
-        NoiseStop, UnitPsf, backprojection, hidden_variance, normalize, positive_start,
-        smooth_start,
+        NoiseStop, UnitPsf, backprojection, hidden_variance, mask_weak_exposure, normalize,
+        positive_start, smooth_start,
     };
     use crate::core::channels::Channel;
     use crate::psf::basic::disk;
@@ -552,6 +566,16 @@ mod tests {
         let start = positive_start(&ones, &op, &weights);
         assert!(start[..63 * 64].iter().all(|&v| v == 1.));
         assert!(start[63 * 64..].iter().all(|&v| v == 0.));
+    }
+
+    #[test]
+    fn exposure_cutoff_is_relative_and_keeps_the_threshold() {
+        for peak in [1e-25_f64, 1.0, 8.0] {
+            let limit = peak * 1e-7;
+            let mut exposure = [0.0, limit.next_down(), limit, peak];
+            mask_weak_exposure(&mut exposure);
+            assert_eq!(exposure, [0.0, 0.0, limit, peak]);
+        }
     }
 
     #[test]

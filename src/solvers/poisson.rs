@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use ndarray::Array2;
 
-use super::setup::{UnitPsf, backprojection, positive_start};
+use super::setup::{UnitPsf, backprojection, mask_weak_exposure, positive_start};
 use crate::core::conv::Convolution;
 use crate::core::diagnostics::SolveReport;
 use crate::core::ops::{Accumulator, compensated_sum, dot, peak, relative_change, subtract, sum};
@@ -161,12 +161,15 @@ impl PoissonEm<'_> {
             .iter()
             .map(|&v| (v - self.background).max(0.0))
             .collect();
-        let sensitivity = operator.adjoint_f64(&vec![1.0; observed.len()]);
+        let mut sensitivity = operator.adjoint_f64(&vec![1.0; observed.len()]);
+        // Find truly empty rows before masking weak columns. A faint row
+        // can still constrain a well-exposed scene sample.
+        let unreachable = operator.unreachable_rows(&sensitivity);
+        mask_weak_exposure(&mut sensitivity);
         let grid = PenaltyGrid {
             dims: operator.input_dims(),
             sensitivity: &sensitivity,
         };
-        let unreachable = operator.unreachable_rows(&sensitivity);
         // An impossible observation has zero influence on the transpose.
         // Remove it before the FFT so it cannot leak into adjacent samples.
         for &i in &unreachable {
@@ -243,7 +246,7 @@ impl PoissonEm<'_> {
             for &i in &problem.unreachable {
                 predicted[i] = 0.0;
             }
-            let correction = operator.backproject(&predicted, &sensitivity);
+            let correction = operator.adjoint_f64(&predicted);
             let next = self.maximize(point, &correction, &problem, weights.as_deref());
             let update = relative_change(&next, &estimate)?;
             if self.accelerate {
@@ -332,7 +335,9 @@ impl PoissonEm<'_> {
 
     /// White's damping attenuates small deviations using their relative deviance.
     fn ratio(&self, count: f64, mean: f64) -> f64 {
-        if mean == 0.0 && count == 0.0 {
+        // No positive scene sample contributes to a zero prediction. A
+        // count divided by the local floor here can swamp the entire FFT.
+        if mean == 0.0 {
             return 0.0;
         }
         let mean = mean.max(self.floor(count));

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::setup::{UnitPsf, smooth_start};
+use super::setup::{UnitPsf, mask_weak_exposure, smooth_start};
 use crate::core::conv::Convolution;
 use crate::core::diagnostics::SolveReport;
 use crate::core::ops::{relative_change, sum, sum_squares};
@@ -120,23 +120,27 @@ impl<'a> LeastSquares<'a> {
         result
     }
 
-    /// WPL divides by the row sums of A'A. Use the same exposure-aware
-    /// transpose for both the diagonal and the update to avoid magnifying
-    /// FFT roundoff in weakly observed columns.
+    /// WPL divides by the row sums of A'A. A zero inverse freezes columns
+    /// with too little exposure for a reliable update.
     pub(crate) fn preconditioned(&self, epsilon: f32) -> Direction {
-        let exposure = self.operator.adjoint_f64(&vec![1.0; self.observed.len()]);
-        let response = self.apply(&vec![1.0; self.operator.input_len()]);
-        let mut inverse = self.operator.backproject(&response, &exposure);
+        let mut inverse = self.operator.adjoint_f64(&vec![1.0; self.observed.len()]);
+        mask_weak_exposure(&mut inverse);
+        // Except under zero extension, A preserves a constant scene and
+        // the column sums above already give the diagonal majorizer.
+        let diagonal = (self.operator.boundary() == Some(Boundary::Zero)).then(|| {
+            let response = self.apply(&vec![1.0; self.operator.input_len()]);
+            self.operator.adjoint_f64(&response)
+        });
         // The raw transpose contains the kernel mass in both the numerator
         // and denominator. Scale the additive floor to the same units.
-        for (value, &s) in inverse.iter_mut().zip(&exposure) {
-            *value = if s > 0.0 {
-                (value.max(0.0) + self.mass * f64::from(epsilon)).recip()
-            } else {
-                0.0
-            };
+        let floor = self.mass * f64::from(epsilon);
+        for (i, value) in inverse.iter_mut().enumerate() {
+            if *value > 0.0 {
+                let sum = diagonal.as_ref().map_or(*value, |sums| sums[i]);
+                *value = (sum.max(0.0) + floor).recip();
+            }
         }
-        Direction::Preconditioned { exposure, inverse }
+        Direction::Preconditioned { inverse }
     }
 
     /// Compute the true residual at the accepted scene, including after projection.
@@ -194,8 +198,6 @@ pub(crate) enum Direction {
     Adjoint,
     /// `A' r` scaled by the inverse diagonal majorizer of the normal matrix.
     Preconditioned {
-        /// Column sums used to refine weak contributions in the transpose.
-        exposure: Vec<f64>,
         /// Reciprocal row sums including the configured floor.
         inverse: Vec<f64>,
     },
@@ -250,8 +252,8 @@ impl ProjectedGradient {
         let stop_reason = loop {
             let mut direction = match &self.direction {
                 Direction::Adjoint => problem.adjoint(&residual),
-                Direction::Preconditioned { exposure, inverse } => {
-                    let mut back = problem.operator.backproject(&residual, exposure);
+                Direction::Preconditioned { inverse } => {
+                    let mut back = problem.operator.adjoint_f64(&residual);
                     for (value, scale) in back.iter_mut().zip(inverse) {
                         *value *= scale;
                     }

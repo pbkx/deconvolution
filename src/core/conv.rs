@@ -26,9 +26,6 @@ const OUTSIDE: usize = usize::MAX;
 /// Measured cost of one FFT grid sample and `log2` factor, in kernel taps.
 const FFT_COST: f64 = 1.0;
 
-/// Reserve eight bits of the working significand for transform roundoff.
-const FAINT: f64 = 256.0 * f64::EPSILON;
-
 /// Convolution with a fixed kernel, image size, and boundary model.
 pub(crate) struct Convolution {
     /// Scene dimensions, including the unknown border for an open frame.
@@ -550,49 +547,19 @@ impl Convolution {
         let Backend::Fft {
             plan,
             grid,
-            samples,
             transfer,
-            largest_tap,
             ..
         } = &self.backend
         else {
             unreachable!()
         };
-        let fill = |target: &mut Vec<f64>| {
-            if adjoint {
-                self.embed(input, target, *grid);
-            } else {
-                self.extend(input, target, *grid);
-            }
-        };
-        fill(&mut work.real);
+        if adjoint {
+            self.embed(input, &mut work.real, *grid);
+        } else {
+            self.extend(input, &mut work.real, *grid);
+        }
         plan.forward(work);
         multiply(plan, work, transfer, adjoint);
-
-        // Padding can contain zeros even when the whole frame is bright.
-        let peak = magnitude(input);
-        let dim = |v: &f64| v.abs() < FAINT * peak * largest_tap;
-        let needs_check = if adjoint {
-            work.real.iter().any(dim)
-        } else {
-            self.crop_rows(*grid)
-                .any(|row| work.real[row].iter().any(dim))
-        };
-        if needs_check && (extreme(input, peak) || extreme(samples, *largest_tap)) {
-            let mut image = Vec::new();
-            fill(&mut image);
-            let mut taps = Vec::new();
-            kernel_grid(
-                samples,
-                self.kernel,
-                *grid,
-                self.axes.each_ref().map(|axis| axis.circular),
-                &mut taps,
-                &mut Vec::new(),
-                |i| visible(i, self.kernel, self.output, self.boundary),
-            );
-            refine_product(plan, work, &image, &taps, adjoint);
-        }
     }
 
     /// Sum each trailing frame-sized window of the extended grid in place.
@@ -710,18 +677,6 @@ impl Convolution {
                 plan.forward(workspace);
                 multiply(plan, workspace, image_spectrum, true);
                 let circular = self.axes.each_ref().map(|axis| axis.circular);
-                let (x, y) = (magnitude(image), weight_peak);
-                if (extreme(image, x) || extreme(weights, y))
-                    && (0..kernel_len).filter(|&i| include(i)).any(|i| {
-                        let p = lag_position(i, self.kernel, *grid, circular);
-                        workspace.real[p].abs() < FAINT * x * y
-                    })
-                {
-                    let (mut scene, mut frame) = (Vec::new(), Vec::new());
-                    self.extend(image, &mut scene, *grid);
-                    self.embed(weights, &mut frame, *grid);
-                    refine_product(plan, workspace, &frame, &scene, true);
-                }
                 for (index, value) in output.iter_mut().enumerate() {
                     if include(index) && visible(index, self.kernel, self.output, self.boundary) {
                         let position = lag_position(index, self.kernel, *grid, circular);
@@ -1055,90 +1010,6 @@ fn multiply(plan: &RealFft, work: &mut FftWorkspace, other: &[Complex64], adjoin
         *v *= if adjoint { h.conj() } else { h };
     }
     plan.inverse(work);
-}
-
-/// Whether a nonzero sample could be buried in transform roundoff.
-fn extreme(values: &[impl Copy + Into<f64>], peak: f64) -> bool {
-    values.iter().any(|&x| {
-        let magnitude = x.into().abs();
-        magnitude > 0.0 && magnitude < FAINT * peak
-    })
-}
-
-/// Separate widely different magnitudes without splitting ordinary blurs.
-/// Each pass takes the next 23 bits of dynamic range, skipping empty gaps.
-fn bands(values: &[f64]) -> Vec<std::ops::RangeInclusive<f64>> {
-    let mut high = magnitude(values);
-    let magnitudes = || values.iter().map(|x| x.abs()).filter(|&x| x > 0.);
-    let smallest = magnitudes().fold(high, f64::min);
-    let mut bands = Vec::new();
-    while smallest < high * FAINT {
-        let low = high * f64::from(f32::EPSILON);
-        bands.push(low..=high);
-        high = magnitudes().filter(|&x| x < low).fold(0.0, f64::max);
-    }
-    if high > 0.0 {
-        bands.push(smallest..=high);
-    }
-    bands
-}
-
-/// A bright source can swamp a faint one far outside its support. Transform
-/// separate magnitude ranges and only accumulate them where they contribute.
-/// The convolution of two binary masks counts contributing pairs. Rounding
-/// these integer counts avoids mistaking numerical leakage for a real signal.
-fn refine_product(
-    plan: &RealFft,
-    work: &mut FftWorkspace,
-    left: &[f64],
-    right: &[f64],
-    adjoint: bool,
-) {
-    let transform = |work: &mut FftWorkspace,
-                     data: &[f64],
-                     band: &std::ops::RangeInclusive<f64>,
-                     mask: bool| {
-        for (value, &x) in work.real.iter_mut().zip(data) {
-            let inside = band.contains(&x.abs());
-            *value = if mask {
-                f64::from(inside)
-            } else if inside {
-                x
-            } else {
-                0.
-            };
-        }
-        let dc = compensated_sum(work.real.iter().copied());
-        plan.forward(work);
-        work.spectrum[0] = Complex64::new(dc, 0.);
-    };
-    let mut sums = vec![Accumulator::default(); left.len()];
-    let mut seen = vec![false; left.len()];
-    let (mut support, mut transfer) = (Vec::new(), Vec::new());
-    let left_bands = bands(left);
-    for b in bands(right) {
-        transform(work, right, &b, true);
-        std::mem::swap(&mut support, &mut work.spectrum);
-        transform(work, right, &b, false);
-        std::mem::swap(&mut transfer, &mut work.spectrum);
-        for a in &left_bands {
-            transform(work, left, a, true);
-            multiply(plan, work, &support, adjoint);
-            for (visible, &count) in seen.iter_mut().zip(&work.real) {
-                *visible = count > 0.5;
-            }
-            transform(work, left, a, false);
-            multiply(plan, work, &transfer, adjoint);
-            for ((sum, &value), &visible) in sums.iter_mut().zip(&work.real).zip(&seen) {
-                if visible {
-                    sum.add(value);
-                }
-            }
-        }
-    }
-    for (value, sum) in work.real.iter_mut().zip(sums) {
-        *value = sum.total();
-    }
 }
 
 /// Detect a point blur on the transform grid, including taps that coincide
@@ -1726,17 +1597,28 @@ mod tests {
             op.local_fallback(&image, Some(super::magnitude(residual)))
                 .is_none()
         );
-        let blurred = op.apply(&image);
-        assert!((blurred[0] - taps[960]).abs() < 1e-16);
-        assert!((blurred[1] - 1e-20).abs() < 1e-26);
+        // Only the first output sees the bright corner. The remaining
+        // background is below the roundoff of the full transform.
+        let blurred = op.apply_f64(&image);
+        assert!((blurred[0] - f64::from(taps[960])).abs() < 1e-16);
+        assert!(blurred[1..].iter().all(|&v| (v - 1e-20).abs() < 1e-16));
         assert!(
             op.local_fallback(&vec![f32::from_bits(1); op.input_len()], None)
                 .is_some()
         );
     }
 
+    /// FFT roundoff scales with the peak of the product, even at dark pixels.
+    fn assert_fft_close(actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len());
+        let tolerance = 64.0 * f64::EPSILON * super::magnitude(expected);
+        for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - b).abs() <= tolerance, "sample {i}: {a} vs {b}");
+        }
+    }
+
     #[test]
-    fn bright_sources_do_not_swamp_faint_pixels_outside_their_support() {
+    fn high_contrast_forward_and_adjoint_match_direct_sums() {
         let frame = [1, 64, 64];
         let dims = [1, 8, 8];
         let mut taps = [1. / 64.; 64];
@@ -1754,13 +1636,13 @@ mod tests {
             let x = scene(op.input_len());
             let y = scene(op.output_len());
             assert!(matches!(op.backend, Backend::Fft { .. }));
-            assert_eq!(op.apply(&x), direct.apply(&x), "{boundary:?}");
-            assert_eq!(op.adjoint(&y), direct.adjoint(&y), "{boundary:?}");
+            assert_fft_close(&op.apply_f64(&x), &direct.apply_f64(&x));
+            assert_fft_close(&op.adjoint_f64(&y), &direct.adjoint_f64(&y));
         }
     }
 
     #[test]
-    fn a_faint_tap_or_kernel_gradient_survives_an_isolated_peak() {
+    fn isolated_peaks_and_faint_taps_stay_within_fft_roundoff() {
         let mut taps = [1. / 64.; 64];
         taps[0] = 2.0_f32.powi(-80);
         let build = |fft| {
@@ -1778,10 +1660,13 @@ mod tests {
         impulse[0] = 1.;
         let mut image = [2.0_f32.powi(-20); 4096];
         image[0] = 2.0_f32.powi(60);
-        assert_eq!(op.apply(&impulse), direct.apply(&impulse));
-        assert_eq!(op.adjoint(&impulse), direct.adjoint(&impulse));
+        assert_fft_close(&op.apply_f64(&impulse), &direct.apply_f64(&impulse));
+        assert_fft_close(&op.adjoint_f64(&impulse), &direct.adjoint_f64(&impulse));
         for (x, y) in [(&image, &impulse), (&impulse, &image)] {
-            assert_eq!(op.kernel_adjoint(x, y), direct.kernel_adjoint(x, y));
+            assert_fft_close(
+                &op.kernel_adjoint_f64(x, y, |_| true),
+                &direct.kernel_adjoint_f64(x, y, |_| true),
+            );
         }
     }
 
