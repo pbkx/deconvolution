@@ -225,8 +225,11 @@
 //! `f16` feature. Use the same sample type for the data and PSF. Restored arrays
 //! keep that type and shape. Inputs and results have at most `f32` precision.
 //! Use a suffix such as `1.0_f32` in array literals to select single precision.
-//! Non-finite samples, overflow, and nonzero `f64` inputs that round to zero
-//! return [`Error::NonFiniteInput`].
+//!
+//! Tiny `f64` samples, such as the tails of a Gaussian PSF, can round to zero.
+//! If a nonzero sample rounds to zero and no value in that array rounds to a
+//! normal `f32`, the solver returns [`Error::NonFiniteInput`]. Non-finite samples
+//! and overflow return the same error.
 //!
 //! Use [`nd::known_psf`] for images in `(height, width)` order and [`nd::microscopy`]
 //! for volumes in `(depth, height, width)` order. Both modules provide the same

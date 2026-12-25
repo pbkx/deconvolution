@@ -288,6 +288,12 @@ fn f64_conversion_checks_inputs_and_kernels_before_rounding() {
             sample.to_bits()
         );
     }
+    for sample in [min / 2.0, -min / 2.0] {
+        assert_eq!(
+            sample.to_f32().unwrap().to_bits(),
+            (sample as f32).to_bits()
+        );
+    }
     let image = Array2::ones((3, 4));
     let volume = Array3::ones((2, 3, 4));
     for invalid in [
@@ -296,9 +302,8 @@ fn f64_conversion_checks_inputs_and_kernels_before_rounding() {
         f64::INFINITY,
         max.next_up(),
         -max.next_up(),
-        min / 2.0,
-        -min / 2.0,
     ] {
+        assert_eq!(invalid.to_f32(), Err(Error::NonFiniteInput));
         let mut psf = Array2::ones((1, 3));
         psf[(0, 2)] = invalid;
         assert_eq!(
@@ -321,6 +326,11 @@ fn f64_conversion_checks_inputs_and_kernels_before_rounding() {
             Error::NonFiniteInput
         );
     }
+    let negative = ndarray::array![[1.0, -min, 1.0]];
+    assert_eq!(
+        nd::known_psf::cmle(&image, &negative).unwrap_err(),
+        Error::InvalidPsf
+    );
     let empty = Array3::zeros((0, 2, 3));
     assert_eq!(
         nd::microscopy::gmle(&volume, &empty).unwrap_err(),
@@ -364,6 +374,39 @@ fn strided_volumes_keep_axis_order_and_solver_diagnostics() {
     .unwrap();
     assert_eq!(double, expected.mapv(f64::from));
     assert_eq!(actual, report);
+}
+
+#[test]
+fn f64_gaussian_tails_match_explicit_f32_rounding() {
+    // At sigma 1 the corner is exp(-225), which rounds to zero in f32.
+    let psf = Array2::from_shape_fn((31, 31), |(y, x)| {
+        (-0.5 * ((y as f64 - 15.0).powi(2) + (x as f64 - 15.0).powi(2))).exp()
+    });
+    let mut image = Array2::from_shape_fn((24, 20), |(y, x)| 1.0 + ((x * y) % 7) as f64);
+    image[(0, 0)] = 1e-60;
+    let (restored, report) = nd::known_psf::richardson_lucy(&image, &psf).unwrap();
+    let (expected, single_report) =
+        nd::known_psf::richardson_lucy(&image.mapv(|v| v as f32), &psf.mapv(|v| v as f32)).unwrap();
+    assert_eq!(restored, expected.mapv(f64::from));
+    assert_eq!(report, single_report);
+}
+
+#[test]
+fn f64_underflow_is_checked_separately_for_each_array() {
+    let tiny = f64::from(f32::from_bits(1)) / 2.0;
+    let normal = f64::from(f32::MIN_POSITIVE);
+    let subnormal = f64::from(f32::MIN_POSITIVE.next_down());
+    let delta = Array3::ones((1, 1, 1));
+    let restore = |a, b| nd::microscopy::wiener(&ndarray::array![[[a, b]]], &delta);
+    assert!(restore(0.0, -0.0).is_ok());
+    assert!(restore(subnormal, 0.0).is_ok());
+    assert!(restore(-tiny, normal).is_ok());
+    assert_eq!(restore(tiny, subnormal).unwrap_err(), Error::NonFiniteInput);
+    assert_eq!(restore(0.0, -tiny).unwrap_err(), Error::NonFiniteInput);
+    assert_eq!(
+        nd::microscopy::wiener(&delta, &ndarray::array![[[tiny]]]).unwrap_err(),
+        Error::NonFiniteInput
+    );
 }
 
 #[test]

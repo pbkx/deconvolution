@@ -22,7 +22,12 @@ mod sealed {
         /// Prepare the observation or kernel for the solver.
         fn input<D: Dimension>(input: &Array<T, D>) -> Result<Cow<'_, Array<f32, D>>>;
         /// Return the restored samples in the original type.
-        fn output<D: Dimension>(input: Array<f32, D>) -> Result<Array<T, D>>;
+        fn output<D: Dimension>(input: Array<f32, D>) -> Result<Array<T, D>>
+        where
+            T: NdSample,
+        {
+            convert(&input, T::from_f32)
+        }
     }
 
     /// The solver accepts strided observations and returns a finite, owned array.
@@ -44,13 +49,29 @@ mod sealed {
     /// Other sample widths require checked conversion in both directions.
     pub struct Converted;
 
-    impl<T: NdSample> Storage<T> for Converted {
-        fn input<D: Dimension>(input: &Array<T, D>) -> Result<Cow<'_, Array<f32, D>>> {
-            convert(input, T::to_f32).map(Cow::Owned)
+    impl Storage<f64> for Converted {
+        fn input<D: Dimension>(input: &Array<f64, D>) -> Result<Cow<'_, Array<f32, D>>> {
+            let mut has_normal = false;
+            let mut underflow = false;
+            let output = convert(input, |value| {
+                let rounded = value.to_f32()?;
+                has_normal |= rounded.is_normal();
+                underflow |= rounded == 0.0 && value != 0.0;
+                Ok(rounded)
+            })?;
+            // A Gaussian tail can round to zero. If even the peak is zero or
+            // subnormal, losing samples can erase a significant part of the data.
+            if underflow && !has_normal {
+                return Err(Error::NonFiniteInput);
+            }
+            Ok(Cow::Owned(output))
         }
+    }
 
-        fn output<D: Dimension>(input: Array<f32, D>) -> Result<Array<T, D>> {
-            convert(&input, T::from_f32)
+    #[cfg(feature = "f16")]
+    impl Storage<half::f16> for Converted {
+        fn input<D: Dimension>(input: &Array<half::f16, D>) -> Result<Cow<'_, Array<f32, D>>> {
+            convert(input, NdSample::to_f32).map(Cow::Owned)
         }
     }
 
@@ -76,13 +97,18 @@ use sealed::Storage;
 /// The image and PSF are rounded to `f32` before restoration. The result has
 /// the same sample type as the input, with at most `f32` precision. This trait
 /// is sealed.
+///
+/// A nonzero `f64` may round to zero if another sample in the same array
+/// rounds to a magnitude of at least [`f32::MIN_POSITIVE`]. Otherwise, losing
+/// a nonzero sample returns [`Error::NonFiniteInput`].
 pub trait NdSample: Copy + sealed::Sealed {
-    /// Convert a sample into the crate's `f32` compute path.
+    /// Convert a sample into the crate's `f32` compute path. A tiny `f64`
+    /// can round to zero. The array solvers check for this across each input.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NonFiniteInput`] when the sample is `NaN`, infinite, or
-    /// larger in magnitude than `f32::MAX`, or a nonzero `f64` that rounds to zero.
+    /// larger in magnitude than `f32::MAX`.
     fn to_f32(self) -> Result<f32>;
 
     /// Convert a finite `f32` solver output back into the sample type.
@@ -114,12 +140,10 @@ impl NdSample for f32 {
 
 impl NdSample for f64 {
     fn to_f32(self) -> Result<f32> {
-        let value = self as f32;
-        // Rounding to zero could erase a negative PSF tap or a faint observation.
-        if self.abs() > f64::from(f32::MAX) || (value == 0.0 && self != 0.0) {
+        if self.abs() > f64::from(f32::MAX) {
             return Err(Error::NonFiniteInput);
         }
-        finite(value)
+        finite(self as f32)
     }
 
     fn from_f32(value: f32) -> Result<Self> {
@@ -143,7 +167,7 @@ impl NdSample for half::f16 {
 /// Convert elements in logical order, even for transposed or reversed axes.
 fn convert<T: Copy, U, D: Dimension>(
     input: &Array<T, D>,
-    sample: impl Fn(T) -> Result<U>,
+    mut sample: impl FnMut(T) -> Result<U>,
 ) -> Result<Array<U, D>> {
     let mut values = Vec::with_capacity(input.len());
     for &value in input {
