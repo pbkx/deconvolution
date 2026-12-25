@@ -95,6 +95,7 @@ pub fn add_readout_noise(input: &Array2<f32>, sigma: f32, seed: u64) -> Result<A
     add_gaussian_noise(input, sigma, seed)
 }
 
+/// Reject empty images and non-finite samples before drawing noise.
 fn validate_input(input: &Array2<f32>) -> Result<()> {
     if input.is_empty() {
         return Err(Error::EmptyImage);

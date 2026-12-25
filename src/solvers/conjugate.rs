@@ -186,3 +186,21 @@ fn advance(estimate: &[f64], direction: &[f64], step: f64) -> Vec<f64> {
         .map(|(&x, &d)| step.mul_add(d, x))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::advance;
+
+    #[test]
+    fn scaled_updates_round_only_the_result() {
+        let big = f64::MAX;
+        assert_eq!(advance(&[-big], &[big], 2.0), [big]);
+
+        let eps = f64::EPSILON;
+        assert_eq!(advance(&[-1.0], &[1.0 - eps], 1.0 + eps), [-eps.powi(2)]);
+
+        // The exact result is halfway between the first two positive subnormals.
+        let tiny = f64::from_bits(1);
+        assert_eq!(advance(&[tiny], &[tiny], 0.5), [f64::from_bits(2)]);
+    }
+}

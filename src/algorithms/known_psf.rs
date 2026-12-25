@@ -66,12 +66,13 @@ pub(crate) fn run_array<C: KnownPsf, D: Dimension>(
     })
 }
 
-/// Check the original signs before normalization can erase a weak negative tap.
+/// Normalize the PSF according to the solver's sign requirements.
 fn unit_psf<C: KnownPsf, D: Dimension>(psf: &Array<f32, D>) -> Result<UnitPsf> {
-    if C::NONNEGATIVE_PSF && psf.iter().any(|&v| v < 0.0) {
-        return Err(Error::InvalidPsf);
-    }
-    let mut kernel = UnitPsf::new(psf)?;
+    let mut kernel = if C::NONNEGATIVE_PSF {
+        UnitPsf::nonnegative(psf)?
+    } else {
+        UnitPsf::new(psf)?
+    };
     // Empty planes must not enlarge the scene over which penalties act.
     kernel.trim_padding()?;
     Ok(kernel)

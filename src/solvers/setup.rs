@@ -15,8 +15,6 @@ const SUPPORT_FRACTION: f32 = 0.1;
 /// Pixels seen with less total weight than this start from the observation, or
 /// from the mean outside the frame.
 const MIN_EXPOSURE: f64 = 1e-2;
-/// Negative PSF samples below this fraction of the peak count as round-off.
-const NEGATIVE_TOLERANCE: f64 = 1e-4;
 
 /// Extra noise assumed for 8-bit images, in gray levels.
 ///
@@ -219,33 +217,21 @@ pub(crate) struct UnitPsf {
 impl UnitPsf {
     /// Normalize a finite PSF, permitting signed kernels for linear models.
     pub(crate) fn new<D: Dimension>(psf: &Array<f32, D>) -> Result<Self> {
-        Self::prepare(psf, false)
-    }
-
-    /// Require a nonnegative PSF for a Poisson model, allowing negative roundoff.
-    pub(crate) fn nonnegative<D: Dimension>(psf: &Array<f32, D>) -> Result<Self> {
-        Self::prepare(psf, true)
-    }
-
-    /// Check the original signs before normalization can reverse them.
-    fn prepare<D: Dimension>(psf: &Array<f32, D>, positive: bool) -> Result<Self> {
         if psf.is_empty() {
             return Err(Error::InvalidPsf);
         }
         let dims = dims3(psf.shape())?;
         let mut values: Vec<f32> = psf.iter().copied().collect();
-        if positive {
-            finite(&values)?;
-            let limit = NEGATIVE_TOLERANCE * f64::from(peak(&values));
-            for value in &mut values {
-                if f64::from(*value) < -limit {
-                    return Err(Error::InvalidPsf);
-                }
-                *value = value.max(0.0);
-            }
-        }
         normalize(&mut values)?;
         Ok(Self { values, dims })
+    }
+
+    /// Reject negative taps before normalization can erase them or reverse their sign.
+    pub(crate) fn nonnegative<D: Dimension>(psf: &Array<f32, D>) -> Result<Self> {
+        if psf.iter().any(|&value| value < 0.0) {
+            return Err(Error::InvalidPsf);
+        }
+        Self::new(psf)
     }
 
     /// Discard outer zero planes before allocating an estimated scene. Keep
@@ -618,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn poisson_psfs_tolerate_round_off_but_not_signed_kernels() {
+    fn nonnegative_psfs_reject_negative_taps_before_normalization() {
         assert_eq!(
             UnitPsf::nonnegative(&array![[-0.5_f32, -0.5]]).unwrap_err(),
             Error::InvalidPsf
@@ -631,8 +617,14 @@ mod tests {
             UnitPsf::new(&array![[0., 0.]]).unwrap_err(),
             Error::InvalidPsf
         );
-        let noisy = UnitPsf::nonnegative(&array![[0.5_f32, -1.0e-7, 0.5]]).unwrap();
-        assert_eq!(noisy.values, [0.5, 0.0, 0.5]);
+        assert_eq!(
+            UnitPsf::nonnegative(&array![[0.5_f32, -1.0e-7, 0.5]]).unwrap_err(),
+            Error::InvalidPsf
+        );
+        assert_eq!(
+            UnitPsf::nonnegative(&array![[f32::MAX, -f32::from_bits(1)]]).unwrap_err(),
+            Error::InvalidPsf
+        );
         assert_eq!(
             UnitPsf::nonnegative(&array![[-0.5_f32, 2.0, -0.5]]).unwrap_err(),
             Error::InvalidPsf

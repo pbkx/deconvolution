@@ -326,12 +326,7 @@
 //! Runnable examples: See `examples/` and the repository README.
 
 mod algorithms;
-// Keep the existing solvers on legacy until each family moves to the shared core.
-#[allow(dead_code)]
 mod core;
-mod legacy;
-// Solver families will adopt the common setup as they move off the legacy core.
-#[allow(dead_code)]
 mod solvers;
 
 pub mod blind;

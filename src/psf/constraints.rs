@@ -58,6 +58,7 @@ pub fn apply_constraints(kernel: &Kernel2D, constraints: &[PsfConstraint]) -> Re
     Ok(projected)
 }
 
+/// Clamp negative samples to zero without rescaling the remaining taps.
 fn project_nonnegative(kernel: &Kernel2D) -> Result<Kernel2D> {
     let (height, width) = kernel.dims();
     let mut projected = Array2::zeros((height, width));
@@ -69,12 +70,14 @@ fn project_nonnegative(kernel: &Kernel2D) -> Result<Kernel2D> {
     Kernel2D::new(projected)
 }
 
+/// Normalize a copy so later constraints see a kernel with unit gain.
 fn project_normalize_sum(kernel: &Kernel2D) -> Result<Kernel2D> {
     let mut projected = kernel.clone();
     projected.normalize()?;
     Ok(projected)
 }
 
+/// Zero samples outside the mask while preserving the kernel dimensions.
 fn project_support_mask(kernel: &Kernel2D, mask: &Array2<bool>) -> Result<Kernel2D> {
     if mask.is_empty() {
         return Err(Error::InvalidParameter);

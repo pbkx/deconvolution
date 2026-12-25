@@ -7,7 +7,18 @@ keywords = ["image", "deconvolution", "deblurring", "restoration", "fft"]
 categories = ["algorithms", "computer-vision", "multimedia::images", "science"]
 license = "MIT"
 description = "Rust image deconvolution and restoration library."
-exclude = [".github/**/*", ".tmp/**/*"]
+include = [
+    "/src/",
+    "/benches/",
+    "/examples/",
+    "/tests/",
+    "/rust-toolchain.toml",
+    "/LICENSE",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/before_deconvolution.png",
+    "/after_deconvolution.png",
+]
 readme = "README.md"
 documentation = "https://docs.rs/deconvolution"
 repository = "https://github.com/pbkx/deconvolution"

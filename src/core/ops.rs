@@ -96,14 +96,6 @@ pub(crate) fn subtract(left: &[f32], right: &[f32]) -> Vec<f32> {
     left.iter().zip(right).map(|(a, b)| a - b).collect()
 }
 
-/// `target += scale * direction`.
-pub(crate) fn add_scaled(target: &mut [f32], scale: f32, direction: &[f32]) {
-    debug_assert_eq!(target.len(), direction.len());
-    for (value, step) in target.iter_mut().zip(direction) {
-        *value = scale.mul_add(*step, *value);
-    }
-}
-
 /// Relative update norm, defined as one when changing from an all-zero estimate.
 pub(crate) fn relative_change<T: Copy + Into<f64>>(next: &[T], previous: &[T]) -> Result<f64> {
     if next.len() != previous.len() {
@@ -131,7 +123,7 @@ pub(crate) fn relative_change<T: Copy + Into<f64>>(next: &[T], previous: &[T]) -
 
 #[cfg(test)]
 mod tests {
-    use super::{add_scaled, dot, peak, relative_change, sum};
+    use super::{dot, peak, relative_change, sum};
 
     #[test]
     fn signed_reductions_retain_the_small_term() {
@@ -139,21 +131,6 @@ mod tests {
         let x = [1., small, -1.];
         assert_eq!(sum(&x), f64::from(small));
         assert_eq!(dot(&x, &[1.; 3]), f64::from(small));
-    }
-
-    #[test]
-    fn scaled_updates_round_only_the_result() {
-        let big = 2.0_f32.powi(127);
-        let mut x = [-big];
-        add_scaled(&mut x, 2., &[big]);
-        assert_eq!(x, [big]);
-        let mut x = [-1.];
-        add_scaled(&mut x, 1. + f32::EPSILON, &[1. - f32::EPSILON]);
-        assert_eq!(x, [-f32::EPSILON.powi(2)]);
-        let mut x = [f32::from_bits(1)];
-        let tiny = 2.0_f32.powi(-75);
-        add_scaled(&mut x, tiny, &[tiny]);
-        assert_eq!(x, [f32::from_bits(2)]);
     }
 
     #[test]
