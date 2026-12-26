@@ -61,9 +61,13 @@ pub enum ChannelMode {
 pub enum RangePolicy {
     /// Preserve the numeric range chosen by the solver.
     PreserveInput,
-    /// Clamp output samples to `[0, 1]`.
+    /// Clamp output samples to the range from zero to the sample type's white level.
+    ///
+    /// The white level is `255` for `u8`, `65_535` for `u16`, and `1.0` for
+    /// floating-point samples.
     Clamp01,
-    /// Clamp output samples to `[-1, 1]`.
+    /// Clamp floating-point samples to `[-1, 1]`. Unsigned images use the
+    /// same range as [`Self::Clamp01`].
     ClampNegPos1,
     /// Do not clamp output samples.
     Unbounded,

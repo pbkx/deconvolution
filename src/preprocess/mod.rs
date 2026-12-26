@@ -1,7 +1,8 @@
 //! Image preprocessing helpers used before restoration.
 //!
-//! Use [`normalize_range`] to rescale the input and [`edgetaper()`] to reduce
-//! boundary ringing. [`estimate_noise_sigma`] measures noise in image sample
+//! Use [`normalize_range`] to clip samples and [`edgetaper()`] to reduce
+//! boundary ringing with [`crate::Padding::None`].
+//! [`estimate_noise_sigma`] measures noise in image sample
 //! units, while [`estimate_nsr`] uses that measurement to estimate
 //! a scalar noise-to-signal ratio.
 

@@ -1,7 +1,7 @@
 //! Edge-windowing helpers for reducing boundary discontinuities.
 //!
-//! Use [`apodize`] or [`window_edges`] before FFT-heavy workflows when hard
-//! image borders would otherwise produce ringing.
+//! With [`crate::Padding::None`], use [`apodize`] or [`window_edges`] if
+//! differences between opposite edges cause ringing.
 
 use std::f64::consts::FRAC_PI_2;
 

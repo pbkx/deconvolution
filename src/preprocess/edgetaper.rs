@@ -1,7 +1,8 @@
 //! Edge tapering for reducing convolution boundary artifacts.
 //!
-//! Use [`edgetaper`] when a known PSF creates visible ringing near image
-//! borders after restoration.
+//! Use [`edgetaper`] with [`crate::Padding::None`] if opposite edges cause
+//! ringing. The default [`crate::wiener`] already estimates the borders,
+//! and tapering first can make the result worse.
 
 use ndarray::Array2;
 
