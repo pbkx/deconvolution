@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::scenes::{centroid, luma8, photo};
+use common::scenes::{centroid, luma8, photo, photograph};
 use deconvolution::blind::{
     self, BlindMaximumLikelihood, BlindParametric, BlindRichardsonLucy, ParametricPsf,
     estimate_parametric_psf,
@@ -81,6 +81,48 @@ fn parametric_search_recovers_the_true_blur() {
             assert!(turn.min(180.0 - turn) < 5.0, "angle {angle_deg}");
         }
         other => panic!("unexpected model {other:?}"),
+    }
+}
+
+#[test]
+fn long_motion_is_found_in_nearly_clean_images() {
+    // A coarse angle grid can favor a short line on a nearly clean image.
+    let scene = photo(240, 14);
+    let config = BlindParametric::new();
+    let start = ParametricPsf::MotionLinear {
+        length: 5.0,
+        angle_deg: 0.0,
+    };
+    for (length, angle, seed) in [(18.0, -9.1, 38), (21.0, 12.3, 40), (15.0, -30.5, 36)] {
+        let psf = motion_linear(length, angle).unwrap();
+        let (_, blurred) = photograph(&scene, &psf, 20);
+        let noisy = add_gaussian_noise(&blurred, 0.0015, seed).unwrap();
+        let estimate = estimate_parametric_psf(&noisy, start, (31, 31), &config).unwrap();
+        let ParametricPsf::MotionLinear {
+            length: found,
+            angle_deg,
+        } = estimate.model
+        else {
+            panic!("unexpected model")
+        };
+        let turn = (angle_deg - angle).rem_euclid(180.0);
+        assert!((found - length).abs() < 1.5, "length {found} for {length}");
+        assert!(
+            turn.min(180.0 - turn) < 4.0,
+            "angle {angle_deg} for {angle}"
+        );
+        // The extra power used to find a starting point must not appear in
+        // the reported noise level or convergence history.
+        assert!(
+            (estimate.noise_sigma - 0.0015).abs() < 0.0005,
+            "{}",
+            estimate.noise_sigma
+        );
+        let report = &estimate.report;
+        assert!((1..=24).contains(&report.iterations));
+        assert_eq!(report.objective_history.len(), report.iterations);
+        assert_eq!(report.psf_update_history.len(), report.iterations);
+        assert!(report.objective_history.windows(2).all(|v| v[1] <= v[0]));
     }
 }
 

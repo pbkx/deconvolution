@@ -177,6 +177,70 @@ impl ObservedSpectrum {
         }
     }
 
+    /// Add a constant noise floor to a copy of the sampled periodogram.
+    /// A fraction of mean power keeps the search independent of image units.
+    pub(crate) fn softened(&self, share: f64) -> Self {
+        let mut samples = self.samples.clone();
+        let total = compensated_sum(samples.iter().map(|s| s.power));
+        let extra = share * total / samples.len() as f64;
+        for sample in &mut samples {
+            sample.power += extra;
+        }
+        Self {
+            dims: self.dims,
+            samples,
+        }
+    }
+
+    /// Compute just the sampled Fourier bins for a sparse motion kernel.
+    /// Use the FFT if the direct sum would visit more taps than grid cells.
+    pub(crate) fn motion_power(&self, kernel: &[f32], dims: Dims) -> Result<Vec<f64>> {
+        let ([1, height, width], [1, kh, kw]) = (self.dims, dims) else {
+            return self.transfer_power(kernel, dims);
+        };
+        if volume(dims)? != kernel.len() {
+            return Err(Error::DimensionMismatch);
+        }
+        // Only multiply frequency and tap indices if they fit in usize.
+        let budget = height * width / self.samples.len();
+        if kh > height
+            || kw > width
+            || height.checked_mul(kh).is_none()
+            || width.checked_mul(kw).is_none()
+            || kernel.iter().filter(|&&v| v != 0.0).nth(budget).is_some()
+        {
+            return self.transfer_power(kernel, dims);
+        }
+        finite(kernel)?;
+        let taps: Vec<_> = kernel
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v != 0.0)
+            .map(|(i, &v)| (i / kw, i % kw, f64::from(v)))
+            .collect();
+        // Reduce phases modulo each dimension before looking up the roots of
+        // unity. As in the FFT path, a change of origin affects only phase.
+        let roots = |n| {
+            (0..n)
+                .map(|i| Complex64::from_polar(1.0, -2.0 * PI * i as f64 / n as f64))
+                .collect::<Vec<_>>()
+        };
+        let rows = roots(height);
+        let cols = roots(width);
+        Ok(self
+            .samples
+            .iter()
+            .map(|sample| {
+                let (y, x) = (sample.index / width, sample.index % width);
+                let mut value = Complex64::default();
+                for &(dy, dx, tap) in &taps {
+                    value += rows[y * dy % height] * cols[x * dx % width] * tap;
+                }
+                value.norm_sqr()
+            })
+            .collect())
+    }
+
     /// Squared transfer magnitude of a kernel at the analyzed frequencies.
     pub(crate) fn transfer_power(&self, kernel: &[f32], kernel_dims: Dims) -> Result<Vec<f64>> {
         if volume(kernel_dims)? != kernel.len() {
@@ -554,6 +618,36 @@ mod tests {
         );
         assert_eq!(
             spectrum.transfer_power(&[f32::NAN], [1, 1, 1]),
+            Err(Error::NonFiniteInput)
+        );
+    }
+
+    #[test]
+    fn sparse_motion_power_matches_the_fft_at_sampled_frequencies() {
+        let dims = [1, 47, 64];
+        let image: Vec<_> = (0..47 * 64).map(|i| (i % 11) as f32).collect();
+        let spectrum = ObservedSpectrum::new(&[&image], dims).unwrap().unwrap();
+        let coarse = spectrum.thinned(64);
+        // An asymmetric, off-center mask and an even width exercise the phase
+        // in both directions. The full sample set exceeds the direct budget.
+        let mut kernel = [0.0; 7 * 8];
+        kernel[0] = 0.125;
+        kernel[17] = 0.375;
+        kernel[55] = 0.5;
+        for bins in [&coarse, &spectrum] {
+            let actual = bins.motion_power(&kernel, [1, 7, 8]).unwrap();
+            let expected = bins.transfer_power(&kernel, [1, 7, 8]).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+            }
+        }
+        assert_eq!(
+            coarse.motion_power(&[1.], [1, 1, 2]),
+            Err(Error::DimensionMismatch)
+        );
+        assert_eq!(
+            coarse.motion_power(&[f32::NAN], [1, 1, 1]),
             Err(Error::NonFiniteInput)
         );
     }

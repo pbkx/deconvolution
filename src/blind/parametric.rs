@@ -25,6 +25,8 @@ const SCAN_RATIO: f32 = 1.6;
 const SCAN_ANGLES: usize = 10;
 /// Frequencies used to compare models during the scan.
 const SCAN_SAMPLES: usize = 2048;
+/// White noise power relative to the mean power of the coarse motion spectrum.
+const MOTION_NOISE_SHARE: f64 = 5e-3;
 /// Step scale after leaving a local optimum, whose angle is already accurate.
 const ESCAPE_STEP_SCALE: f32 = 0.05;
 /// Extra angles on either side of the best coarse angle.
@@ -119,8 +121,10 @@ impl ParametricPsf {
 ///
 /// The search scores candidate kernels by marginal likelihood. It models
 /// the image spectrum as a power-law scene blurred by the candidate, with
-/// additive white noise. After a coarse scan it refines the best parameters
-/// for up to 24 iterations by default. [`parametric_with`] then runs
+/// additive white noise. Linear motion also gets a second scan with a small
+/// noise floor to help find long blurs in clean images. Both candidates are
+/// refined and compared on the original spectrum. Each refinement takes up to
+/// 24 iterations by default. [`parametric_with`] then runs
 /// Richardson-Lucy once with the fitted PSF (18 image updates by default).
 ///
 /// The model suits natural scenes. Strongly periodic images can mislead it.
@@ -167,7 +171,8 @@ impl BlindParametric {
         Self::default()
     }
 
-    /// Set the maximum refinement iterations after the initial scan.
+    /// Set the maximum iterations per refinement. For linear motion the
+    /// report describes the winning refinement on the original spectrum.
     pub fn iterations(mut self, value: usize) -> Self {
         self.iterations = value;
         self
@@ -264,8 +269,8 @@ pub struct ParametricEstimate {
     /// Positive values outside the finite `f32` range are limited to its
     /// smallest or largest positive finite value.
     pub noise_sigma: f32,
-    /// Search diagnostics. The objective is the negative log marginal likelihood
-    /// per frequency.
+    /// Diagnostics for the winning refinement on the original spectrum.
+    /// The objective is the negative log marginal likelihood per frequency.
     pub report: BlindReport,
 }
 
@@ -328,16 +333,7 @@ pub fn estimate_parametric_psf(
         psf_dims,
         constraints,
     };
-    let coarse = Search {
-        spectrum: &spectrum.thinned(SCAN_SAMPLES),
-        ..search
-    };
-    let best = coarse.scan(start, initial_psf)?;
-    let mut current = search.score(best.model, best.psf, None)?;
-    // Subsampling can reverse a comparison. Keep a good starting guess
-    // if it fits the full spectrum better than the scan winner.
-    search.consider(&mut current, start)?;
-    let report = search.refine(&mut current, config)?;
+    let (current, report) = search.estimate(start, initial_psf, config)?;
     let noise = spectrum
         .noise_variance(&current.transfer, &current.fit)
         .sqrt();
@@ -491,6 +487,57 @@ fn samples(psf: &Kernel2D) -> Result<&[f32]> {
 }
 
 impl Search<'_> {
+    /// Compare complete refinements on the observed spectrum. Keep the
+    /// original search on ties, including kernels made identical by a mask.
+    fn estimate(
+        &self,
+        start: ParametricPsf,
+        initial: Kernel2D,
+        config: &BlindParametric,
+    ) -> Result<(Candidate, BlindReport)> {
+        let coarse = Search {
+            spectrum: &self.spectrum.thinned(SCAN_SAMPLES),
+            ..*self
+        };
+        let ordinary = |psf| {
+            let best = coarse.scan(start, psf)?;
+            let mut current = self.score(best.model, best.psf, None)?;
+            // Subsampling can reverse a comparison with a good starting guess.
+            self.consider(&mut current, start)?;
+            let report = self.refine(&mut current, config)?;
+            Ok((current, report))
+        };
+        if !matches!(start, ParametricPsf::MotionLinear { .. }) {
+            return ordinary(initial);
+        }
+
+        // A small angle error moves a long line's spectral zeros enough to
+        // favor a much shorter line. Soften the spectrum only to find a seed.
+        let seed_psf = initial.clone();
+        let softened = || -> Result<_> {
+            let soft = Search {
+                spectrum: &coarse.spectrum.softened(MOTION_NOISE_SHARE),
+                ..*self
+            };
+            let mut seed = soft.scan(start, seed_psf)?;
+            soft.refine(&mut seed, config)?;
+            let mut current = self.score(seed.model, seed.psf, None)?;
+            let report = self.refine(&mut current, config)?;
+            Ok((current, report))
+        };
+        #[cfg(feature = "rayon")]
+        let (first, second) = rayon::join(|| ordinary(initial), softened);
+        #[cfg(not(feature = "rayon"))]
+        let (first, second) = (ordinary(initial), softened());
+        let (candidate, report) = first?;
+        let (alternative, other_report) = second?;
+        if alternative.fit.score < candidate.fit.score {
+            Ok((alternative, other_report))
+        } else {
+            Ok((candidate, report))
+        }
+    }
+
     /// Scan the whole family, then align the angle before trying finer
     /// sizes. Small errors in either can displace sharp spectral zeros.
     fn scan(&self, start: ParametricPsf, initial_psf: Kernel2D) -> Result<Candidate> {
@@ -507,7 +554,7 @@ impl Search<'_> {
         Ok(current)
     }
 
-    /// Refine one coordinate at a time on the full sample set.
+    /// Refine one coordinate at a time on this search's frequency samples.
     fn refine(&self, current: &mut Candidate, config: &BlindParametric) -> Result<BlindReport> {
         let mut report = BlindReport::new();
         let mut scales = vec![f64::from(config.initial_step_scale); parameter_count(current.model)];
@@ -592,7 +639,12 @@ impl Search<'_> {
         near: Option<&SpectrumFit>,
     ) -> Result<Candidate> {
         let dims = [1, self.psf_dims.0, self.psf_dims.1];
-        let transfer = self.spectrum.transfer_power(samples(&psf)?, dims)?;
+        let kernel = samples(&psf)?;
+        let transfer = if matches!(model, ParametricPsf::MotionLinear { .. }) {
+            self.spectrum.motion_power(kernel, dims)?
+        } else {
+            self.spectrum.transfer_power(kernel, dims)?
+        };
         let fit = self.spectrum.fit(&transfer, near);
         finite(&[fit.score])?;
         Ok(Candidate {

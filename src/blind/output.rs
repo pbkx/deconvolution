@@ -17,8 +17,8 @@ pub struct BlindOutput<I> {
 #[derive(Debug, Clone, PartialEq)]
 /// Iteration diagnostics returned by blind solvers.
 pub struct BlindReport {
-    /// Number of alternating updates or parametric refinement iterations.
-    /// Excludes the coarse scan and final fixed-PSF restoration. A black
+    /// Number of alternating updates or iterations in the winning parametric
+    /// refinement. Excludes preliminary scans and final restoration. A black
     /// frame or an uninformative spectrum can require no iterations.
     pub iterations: usize,
     /// Condition that stopped the outer loop. [`StopReason::RelativeUpdate`]
