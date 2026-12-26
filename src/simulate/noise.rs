@@ -12,8 +12,9 @@ use crate::{Error, Result};
 
 /// Add zero-mean Gaussian noise to an `(height, width)` image.
 ///
-/// `sigma` is the intensity standard deviation. `sigma == 0` returns a clone of
-/// the input.
+/// `sigma` is the standard deviation in the same units as the input. Zero
+/// returns a clone of the input. Every positive finite `sigma` is sampled,
+/// though small changes can round away at the pixel's `f32` precision.
 ///
 /// # Errors
 ///
@@ -25,7 +26,7 @@ pub fn add_gaussian_noise(input: &Array2<f32>, sigma: f32, seed: u64) -> Result<
     if !sigma.is_finite() || sigma < 0.0 {
         return Err(Error::InvalidParameter);
     }
-    if sigma <= f32::EPSILON {
+    if sigma == 0.0 {
         return Ok(input.clone());
     }
 

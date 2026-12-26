@@ -1,4 +1,4 @@
-//! Known answers for noise estimates.
+//! Known answers for noise estimation and simulation.
 
 mod common;
 
@@ -6,7 +6,7 @@ use common::scenes::photo;
 use deconvolution::preprocess::{estimate_noise_sigma, estimate_nsr};
 use deconvolution::psf::basic::gaussian2d;
 use deconvolution::simulate::blur::blur;
-use deconvolution::simulate::noise::add_gaussian_noise;
+use deconvolution::simulate::noise::{add_gaussian_noise, add_readout_noise};
 use deconvolution::spectral::UnsupervisedWiener;
 use deconvolution::{Error, Wiener, nd};
 use ndarray::{Array2, array};
@@ -154,4 +154,31 @@ fn ratio_remains_finite_when_sigma_exceeds_the_sample_range() {
     let large = image.mapv(|v| v * f32::MAX);
     assert_eq!(estimate_noise_sigma(&large), Err(Error::NonFiniteInput));
     assert_eq!(estimate_nsr(&large).unwrap(), estimate_nsr(&image).unwrap());
+}
+
+#[test]
+fn gaussian_noise_scales_with_the_image_units() {
+    let scene = photo(32, 12);
+    let sigma = 0.125;
+    let noisy = add_gaussian_noise(&scene, sigma, 5).unwrap();
+    assert_ne!(noisy, scene);
+    // Powers of two scale the samples exactly. The first puts sigma at f32::EPSILON.
+    for scale in [2.0_f32.powi(-20), 2.0_f32.powi(-30)] {
+        let faint = add_gaussian_noise(&(&scene * scale), sigma * scale, 5).unwrap();
+        assert_eq!(faint, &noisy * scale);
+    }
+}
+
+#[test]
+fn gaussian_noise_distinguishes_zero_from_the_smallest_positive_sigma() {
+    let dark = Array2::zeros((16, 16));
+    let sigma = f32::from_bits(1);
+    assert_eq!(add_gaussian_noise(&dark, 0.0, 5).unwrap(), dark);
+    let noisy = add_gaussian_noise(&dark, sigma, 5).unwrap();
+    assert!(noisy.iter().any(|&v| v != 0.0));
+    assert_eq!(add_readout_noise(&dark, sigma, 5).unwrap(), noisy);
+    assert_eq!(
+        add_gaussian_noise(&dark, -sigma, 5),
+        Err(Error::InvalidParameter)
+    );
 }
