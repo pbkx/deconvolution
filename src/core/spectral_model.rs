@@ -192,9 +192,10 @@ impl ObservedSpectrum {
         }
     }
 
-    /// Compute just the sampled Fourier bins for a sparse motion kernel.
-    /// Use the FFT if the direct sum would visit more taps than grid cells.
-    pub(crate) fn motion_power(&self, kernel: &[f32], dims: Dims) -> Result<Vec<f64>> {
+    /// Squared transfer magnitude for a potentially sparse line or disk.
+    /// Compute only the sampled bins when the direct sum visits at most
+    /// as many taps as there are grid cells. Otherwise use the FFT.
+    pub(crate) fn sparse_transfer_power(&self, kernel: &[f32], dims: Dims) -> Result<Vec<f64>> {
         let ([1, height, width], [1, kh, kw]) = (self.dims, dims) else {
             return self.transfer_power(kernel, dims);
         };
@@ -558,7 +559,7 @@ mod tests {
 
     use super::{ObservedSpectrum, Sample, SpectrumFit};
     use crate::Error;
-    use crate::psf::basic::gaussian2d;
+    use crate::psf::basic::{defocus, gaussian2d};
 
     /// White noise low-passed into a `1/f^2` image, blurred, plus sensor noise.
     fn observation(sigma_blur: f32, sigma_noise: f64) -> (Vec<f32>, [usize; 3]) {
@@ -623,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_motion_power_matches_the_fft_at_sampled_frequencies() {
+    fn sparse_transfer_power_matches_the_fft_at_sampled_frequencies() {
         let dims = [1, 47, 64];
         let image: Vec<_> = (0..47 * 64).map(|i| (i % 11) as f32).collect();
         let spectrum = ObservedSpectrum::new(&[&image], dims).unwrap().unwrap();
@@ -634,20 +635,24 @@ mod tests {
         kernel[0] = 0.125;
         kernel[17] = 0.375;
         kernel[55] = 0.5;
+        let disk = defocus(3.0).unwrap();
+        let disk = disk.as_array().as_slice().unwrap();
         for bins in [&coarse, &spectrum] {
-            let actual = bins.motion_power(&kernel, [1, 7, 8]).unwrap();
-            let expected = bins.transfer_power(&kernel, [1, 7, 8]).unwrap();
-            assert_eq!(actual.len(), expected.len());
-            for (a, b) in actual.iter().zip(expected) {
-                assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+            for (taps, dims) in [(disk, [1, 7, 7]), (&kernel[..], [1, 7, 8])] {
+                let actual = bins.sparse_transfer_power(taps, dims).unwrap();
+                let expected = bins.transfer_power(taps, dims).unwrap();
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(expected) {
+                    assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+                }
             }
         }
         assert_eq!(
-            coarse.motion_power(&[1.], [1, 1, 2]),
+            coarse.sparse_transfer_power(&[1.], [1, 1, 2]),
             Err(Error::DimensionMismatch)
         );
         assert_eq!(
-            coarse.motion_power(&[f32::NAN], [1, 1, 1]),
+            coarse.sparse_transfer_power(&[f32::NAN], [1, 1, 1]),
             Err(Error::NonFiniteInput)
         );
     }

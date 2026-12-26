@@ -7,7 +7,7 @@ use deconvolution::blind::{
     self, BlindMaximumLikelihood, BlindParametric, BlindRichardsonLucy, ParametricPsf,
     estimate_parametric_psf,
 };
-use deconvolution::psf::basic::{gaussian2d, motion_linear};
+use deconvolution::psf::basic::{defocus, gaussian2d, motion_linear};
 use deconvolution::psf::{Kernel2D, PsfConstraint};
 use deconvolution::simulate::blur::blur_with;
 use deconvolution::simulate::noise::add_gaussian_noise;
@@ -124,6 +124,45 @@ fn long_motion_is_found_in_nearly_clean_images() {
         assert_eq!(report.psf_update_history.len(), report.iterations);
         assert!(report.objective_history.windows(2).all(|v| v[1] <= v[0]));
     }
+}
+
+#[test]
+fn defocus_is_found_in_nearly_clean_images() {
+    // The unmodified coarse spectrum favors disks with radii near 1 or 2.
+    let start = ParametricPsf::Defocus { radius: 2.0 };
+    let config = BlindParametric::new();
+    for (side, radius) in [(200, 2.25), (200, 6.3), (240, 7.8)] {
+        let (_, blurred) = photograph(&photo(side, 14), &defocus(radius).unwrap(), 20);
+        let noisy = add_gaussian_noise(&blurred, 0.0015, 31).unwrap();
+        let fit = estimate_parametric_psf(&noisy, start, (31, 31), &config).unwrap();
+        let ParametricPsf::Defocus { radius: found } = fit.model else {
+            panic!("expected defocus")
+        };
+        assert!((found - radius).abs() < 0.3, "radius {found} for {radius}");
+        // Only the fit to the original spectrum belongs in the result.
+        assert!((fit.noise_sigma - 0.0015).abs() < 0.0005);
+        let report = &fit.report;
+        assert!((1..=24).contains(&report.iterations));
+        assert_eq!(report.objective_history.len(), report.iterations);
+        assert!(report.objective_history.windows(2).all(|v| v[1] <= v[0]));
+    }
+}
+
+#[test]
+fn defocus_keeps_a_better_start_on_the_original_spectrum() {
+    // The softened scan prefers radius 6.0. One refinement step cannot
+    // reach the better starting radius from there.
+    let start = ParametricPsf::Defocus { radius: 6.3 };
+    let dims = (31, 31);
+    let psf = start.realize(dims).unwrap();
+    let (_, blurred) = photograph(&photo(200, 14), &psf, 20);
+    let noisy = add_gaussian_noise(&blurred, 0.0015, 31).unwrap();
+    let config = BlindParametric::new().iterations(1);
+    let fit = estimate_parametric_psf(&noisy, start, dims, &config).unwrap();
+    assert_eq!(fit.model, start);
+    assert_eq!(fit.psf, psf.normalized().unwrap());
+    assert_eq!(fit.report.iterations, 1);
+    assert_eq!(fit.report.psf_update_history, [0.0]);
 }
 
 #[test]
@@ -298,16 +337,20 @@ fn a_mask_can_exclude_one_trial_without_excluding_the_whole_family() {
         .support_mask(mask)
         .iterations(1)
         .collect_history(false);
-    let model = ParametricPsf::MotionLinear {
-        length: 1.,
-        angle_deg: 90.,
-    };
-    let result = estimate_parametric_psf(&photo(32, 5), model, (7, 7), &config).unwrap();
-    assert_eq!(result.psf.as_array()[[3, 5]], 1.);
-    assert_eq!(result.report.iterations, 1);
-    assert!(result.report.objective_history.is_empty());
-    assert!(result.report.image_update_history.is_empty());
-    assert!(result.report.psf_update_history.is_empty());
+    for model in [
+        ParametricPsf::MotionLinear {
+            length: 1.,
+            angle_deg: 90.,
+        },
+        ParametricPsf::Defocus { radius: 1. },
+    ] {
+        let result = estimate_parametric_psf(&photo(32, 5), model, (7, 7), &config).unwrap();
+        assert_eq!(result.psf.as_array()[[3, 5]], 1.);
+        assert_eq!(result.report.iterations, 1);
+        assert!(result.report.objective_history.is_empty());
+        assert!(result.report.image_update_history.is_empty());
+        assert!(result.report.psf_update_history.is_empty());
+    }
 }
 
 #[test]

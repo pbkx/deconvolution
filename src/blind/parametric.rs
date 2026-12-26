@@ -25,8 +25,8 @@ const SCAN_RATIO: f32 = 1.6;
 const SCAN_ANGLES: usize = 10;
 /// Frequencies used to compare models during the scan.
 const SCAN_SAMPLES: usize = 2048;
-/// White noise power relative to the mean power of the coarse motion spectrum.
-const MOTION_NOISE_SHARE: f64 = 5e-3;
+/// White noise power added to a coarse scan, relative to its mean power.
+const SCAN_NOISE_SHARE: f64 = 5e-3;
 /// Step scale after leaving a local optimum, whose angle is already accurate.
 const ESCAPE_STEP_SCALE: f32 = 0.05;
 /// Extra angles on either side of the best coarse angle.
@@ -121,11 +121,15 @@ impl ParametricPsf {
 ///
 /// The search scores candidate kernels by marginal likelihood. It models
 /// the image spectrum as a power-law scene blurred by the candidate, with
-/// additive white noise. Linear motion also gets a second scan with a small
-/// noise floor to help find long blurs in clean images. Both candidates are
-/// refined and compared on the original spectrum. Each refinement takes up to
-/// 24 iterations by default. [`parametric_with`] then runs
-/// Richardson-Lucy once with the fitted PSF (18 image updates by default).
+/// additive white noise. A small noise floor helps the coarse scan find
+/// defocus and long motion blur in nearly clean images. Defocus uses this
+/// scan to initialize the radius. Linear motion also tries a scan without
+/// the floor. Final refinement, comparisons and noise estimation use the
+/// original spectrum.
+///
+/// Each refinement takes up to 24 iterations by default. [`parametric_with`]
+/// then runs Richardson-Lucy once with the fitted PSF (18 image updates by
+/// default).
 ///
 /// The model suits natural scenes. Strongly periodic images can mislead it.
 pub struct BlindParametric {
@@ -171,8 +175,8 @@ impl BlindParametric {
         Self::default()
     }
 
-    /// Set the maximum iterations per refinement. For linear motion the
-    /// report describes the winning refinement on the original spectrum.
+    /// Set the maximum iterations per refinement. The report describes
+    /// only the winning refinement on the original spectrum.
     pub fn iterations(mut self, value: usize) -> Self {
         self.iterations = value;
         self
@@ -487,8 +491,7 @@ fn samples(psf: &Kernel2D) -> Result<&[f32]> {
 }
 
 impl Search<'_> {
-    /// Compare complete refinements on the observed spectrum. Keep the
-    /// original search on ties, including kernels made identical by a mask.
+    /// Find a starting kernel and refine it on the observed spectrum.
     fn estimate(
         &self,
         start: ParametricPsf,
@@ -507,34 +510,48 @@ impl Search<'_> {
             let report = self.refine(&mut current, config)?;
             Ok((current, report))
         };
-        if !matches!(start, ParametricPsf::MotionLinear { .. }) {
-            return ordinary(initial);
-        }
-
-        // A small angle error moves a long line's spectral zeros enough to
-        // favor a much shorter line. Soften the spectrum only to find a seed.
-        let seed_psf = initial.clone();
-        let softened = || -> Result<_> {
+        // A small radius or angle error can displace spectral zeros enough
+        // to favor a much smaller blur. Soften the spectrum only to find a seed.
+        let softened = |psf| -> Result<_> {
             let soft = Search {
-                spectrum: &coarse.spectrum.softened(MOTION_NOISE_SHARE),
+                spectrum: &coarse.spectrum.softened(SCAN_NOISE_SHARE),
                 ..*self
             };
-            let mut seed = soft.scan(start, seed_psf)?;
+            let mut seed = soft.scan(start, psf)?;
             soft.refine(&mut seed, config)?;
             let mut current = self.score(seed.model, seed.psf, None)?;
             let report = self.refine(&mut current, config)?;
             Ok((current, report))
         };
-        #[cfg(feature = "rayon")]
-        let (first, second) = rayon::join(|| ordinary(initial), softened);
-        #[cfg(not(feature = "rayon"))]
-        let (first, second) = (ordinary(initial), softened());
-        let (candidate, report) = first?;
-        let (alternative, other_report) = second?;
-        if alternative.fit.score < candidate.fit.score {
-            Ok((alternative, other_report))
-        } else {
-            Ok((candidate, report))
+        match start {
+            ParametricPsf::Defocus { .. } => {
+                // Let the radius settle before comparing it with the starting
+                // guess. An early comparison can discard the right disk.
+                let (candidate, report) = softened(initial.clone())?;
+                let mut supplied = self.score(start, initial, None)?;
+                if supplied.fit.score < candidate.fit.score {
+                    let report = self.refine(&mut supplied, config)?;
+                    return Ok((supplied, report));
+                }
+                Ok((candidate, report))
+            }
+            ParametricPsf::MotionLinear { .. } => {
+                let seed_psf = initial.clone();
+                #[cfg(feature = "rayon")]
+                let (first, second) = rayon::join(|| ordinary(initial), || softened(seed_psf));
+                #[cfg(not(feature = "rayon"))]
+                let (first, second) = (ordinary(initial), softened(seed_psf));
+                let (candidate, report) = first?;
+                let (alternative, other_report) = second?;
+                if alternative.fit.score < candidate.fit.score {
+                    Ok((alternative, other_report))
+                } else {
+                    Ok((candidate, report))
+                }
+            }
+            ParametricPsf::Gaussian { .. } | ParametricPsf::OrientedGaussian { .. } => {
+                ordinary(initial)
+            }
         }
     }
 
@@ -640,10 +657,13 @@ impl Search<'_> {
     ) -> Result<Candidate> {
         let dims = [1, self.psf_dims.0, self.psf_dims.1];
         let kernel = samples(&psf)?;
-        let transfer = if matches!(model, ParametricPsf::MotionLinear { .. }) {
-            self.spectrum.motion_power(kernel, dims)?
-        } else {
-            self.spectrum.transfer_power(kernel, dims)?
+        let transfer = match model {
+            ParametricPsf::MotionLinear { .. } | ParametricPsf::Defocus { .. } => {
+                self.spectrum.sparse_transfer_power(kernel, dims)?
+            }
+            ParametricPsf::Gaussian { .. } | ParametricPsf::OrientedGaussian { .. } => {
+                self.spectrum.transfer_power(kernel, dims)?
+            }
         };
         let fit = self.spectrum.fit(&transfer, near);
         finite(&[fit.score])?;
