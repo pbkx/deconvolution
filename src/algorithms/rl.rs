@@ -23,8 +23,16 @@ const DEFAULT_DAMPING: f32 = 0.1;
 /// The solver maximizes the likelihood of `y ~ Poisson(A x + background)`,
 /// where `A` blurs `x` with the PSF and extends it past the image border
 /// according to [`Self::boundary`]. Updates are normalized by the sensitivity
-/// `A' 1`. Scene samples below `1e-7` of the peak sensitivity are treated as
-/// unobserved to avoid amplifying roundoff at the border.
+/// `A' 1` over the observations used. Scene samples below `1e-7` of the peak
+/// sensitivity are treated as unobserved.
+///
+/// With [`Boundary::Zero`], a PSF far off center can leave some observations
+/// exposed only through its faint tails. To keep large update ratios from
+/// spreading roundoff, FFT updates exclude observations at or below `1e-7`
+/// of peak frame exposure (the response to a unit scene). They retain every
+/// positive exposure if the background, readout variance or denominator
+/// floor already limits all ratios to `1e7`. Excluded observations still
+/// contribute to the diagnostics with zero predicted scene light.
 ///
 /// By default the solver stops at the measured noise level, after at most 100
 /// iterations, and estimates the light around the frame. It keeps history.

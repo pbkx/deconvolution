@@ -4,7 +4,9 @@ use std::borrow::Cow;
 
 use ndarray::Array2;
 
-use super::setup::{UnitPsf, backprojection, mask_weak_exposure, positive_start};
+use super::setup::{
+    EXPOSURE_FRACTION, UnitPsf, backprojection, mask_weak_exposure, positive_start,
+};
 use crate::core::conv::Convolution;
 use crate::core::diagnostics::SolveReport;
 use crate::core::ops::{Accumulator, compensated_sum, dot, peak, relative_change, subtract, sum};
@@ -14,7 +16,7 @@ use crate::core::penalty::{
 use crate::core::stopping::Limits;
 use crate::core::validate::{finite, nonnegative, positive};
 use crate::traits::InitialEstimate;
-use crate::{Error, Result, StopReason};
+use crate::{Boundary, Error, Result, StopReason};
 
 /// Exponent in White's damping function.
 const DAMPING_ORDER: i32 = 10;
@@ -85,7 +87,7 @@ struct Problem<'a> {
     brightest: f32,
     /// Measured scene samples and their exposure.
     grid: PenaltyGrid<'a>,
-    /// Frame positions with no contributing scene pixels.
+    /// Frame positions with no usable exposure for the ratio update.
     unreachable: Vec<usize>,
 }
 
@@ -144,6 +146,23 @@ impl PoissonEm<'_> {
         Ok(Some(scene))
     }
 
+    /// Minimum usable row sum as a fraction of the peak under zero extension.
+    /// Keep every positive row if the floor or offset already bounds the ratio
+    /// by the reciprocal of that fraction, as in most shifted Poisson models.
+    fn row_cutoff(&self, observed: &[f32], boundary: Option<Boundary>) -> f64 {
+        if boundary != Some(Boundary::Zero) || f64::from(self.epsilon) >= EXPOSURE_FRACTION {
+            return 0.0;
+        }
+        let offset = f64::from(self.background) + self.readout_variance;
+        if offset > 0.0 {
+            let max_count = f64::from(peak(observed)) + self.readout_variance;
+            if offset >= EXPOSURE_FRACTION * max_count {
+                return 0.0;
+            }
+        }
+        EXPOSURE_FRACTION
+    }
+
     /// Minimize the penalized likelihood, retaining the last accepted scene.
     ///
     /// Measure the reported objective, the noise target and the relative change
@@ -161,17 +180,14 @@ impl PoissonEm<'_> {
             .iter()
             .map(|&v| (v - self.background).max(0.0))
             .collect();
-        let mut sensitivity = operator.adjoint_f64(&vec![1.0; observed.len()]);
-        // Find truly empty rows before masking weak columns. A faint row
-        // can still constrain a well-exposed scene sample.
-        let unreachable = operator.unreachable_rows(&sensitivity);
+        let cutoff = self.row_cutoff(observed, operator.boundary());
+        let (mut sensitivity, unreachable) = operator.ratio_exposure(cutoff);
         mask_weak_exposure(&mut sensitivity);
         let grid = PenaltyGrid {
             dims: operator.input_dims(),
             sensitivity: &sensitivity,
         };
-        // An impossible observation has zero influence on the transpose.
-        // Remove it before the FFT so it cannot leak into adjacent samples.
+        // Exclude these observations from the initial estimate as well.
         for &i in &unreachable {
             signal[i] = 0.0;
         }

@@ -15,6 +15,8 @@ const SUPPORT_FRACTION: f32 = 0.1;
 /// Pixels seen with less total weight than this start from the observation, or
 /// from the mean outside the frame.
 const MIN_EXPOSURE: f64 = 1e-2;
+/// Fraction of peak exposure below which division can amplify FFT roundoff.
+pub(crate) const EXPOSURE_FRACTION: f64 = 1e-7;
 
 /// Extra noise assumed for 8-bit images, in gray levels.
 ///
@@ -308,7 +310,7 @@ pub(crate) fn normalization_divisor(values: &[f32]) -> Result<f64> {
 /// still receives an update. Smaller divisors would amplify FFT roundoff.
 pub(crate) fn mask_weak_exposure(sensitivity: &mut [f64]) {
     let peak = sensitivity.iter().copied().fold(0.0, f64::max);
-    let cutoff = 1e-7 * peak;
+    let cutoff = EXPOSURE_FRACTION * peak;
     for weight in sensitivity {
         if *weight < cutoff {
             *weight = 0.0;

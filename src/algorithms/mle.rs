@@ -28,6 +28,9 @@ const ROUGHNESS_SCALE: f64 = 0.5;
 /// meets the target, the report contains zero iterations and empty histories.
 /// All three solvers treat scene samples with less than `1e-7` of the peak
 /// sensitivity as unobserved to avoid amplifying roundoff at the border.
+/// Under [`Boundary::Zero`] they use the same FFT exposure cutoff as
+/// [`RichardsonLucy`](crate::RichardsonLucy) when the photon shift and
+/// denominator floor leave update ratios above `1e7` possible.
 pub struct Cmle {
     /// Explicit update limit, disabling automatic noise estimation for stopping.
     iterations: Option<usize>,

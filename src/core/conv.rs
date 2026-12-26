@@ -289,11 +289,45 @@ impl Convolution {
     }
 
     /// Frame samples with zero exposure under a nonnegative, nonzero PSF.
+    pub(crate) fn unreachable_rows(&self, sensitivity: &[f64]) -> Vec<usize> {
+        self.rows_up_to(sensitivity, 0.0)
+    }
+
+    /// Scene sensitivity and excluded frame samples for a fixed-PSF ratio update.
+    ///
+    /// A count seen through only the faintest PSF tails can produce a ratio
+    /// large enough for FFT roundoff to swamp the whole transpose. Direct
+    /// sums keep every positive row because the products stay local.
+    pub(crate) fn ratio_exposure(&self, min_fraction: f64) -> (Vec<f64>, Vec<usize>) {
+        let mut frame = vec![1.0_f32; self.output_len()];
+        let mut sensitivity = self.adjoint_f64(&frame);
+        let cutoff = if min_fraction > 0.0 && matches!(self.backend, Backend::Fft { .. }) {
+            min_fraction * magnitude(&sensitivity)
+        } else {
+            0.0
+        };
+        let excluded = self.rows_up_to(&sensitivity, cutoff);
+        // Normalize by the same rows used in the numerator. Truly empty
+        // rows contribute nothing, so they alone need no second transpose.
+        if cutoff > 0.0
+            && excluded
+                .iter()
+                .any(|&i| sensitivity[frame.len() - 1 - i] > 0.0)
+        {
+            for &i in &excluded {
+                frame[i] = 0.0;
+            }
+            sensitivity = self.adjoint_f64(&frame);
+        }
+        (sensitivity, excluded)
+    }
+
+    /// Frame samples whose total exposure is at most the cutoff.
     ///
     /// Only zero extension can remove every tap of a row. Reversing the
     /// spatial axes on both sides of a zero-extended convolution gives its
     /// transpose, so the row sums are the column sums in reverse order.
-    pub(crate) fn unreachable_rows(&self, sensitivity: &[f64]) -> Vec<usize> {
+    fn rows_up_to(&self, sensitivity: &[f64], cutoff: f64) -> Vec<usize> {
         if self.boundary != Some(Boundary::Zero) {
             return Vec::new();
         }
@@ -302,7 +336,7 @@ impl Convolution {
             .iter()
             .rev()
             .enumerate()
-            .filter_map(|(i, &s)| (s == 0.0).then_some(i))
+            .filter_map(|(i, &s)| (s <= cutoff).then_some(i))
             .collect()
     }
 
@@ -1397,6 +1431,29 @@ mod tests {
                 op.insert_frame(&expected, &mut copy);
                 assert_eq!(op.frame(copy), expected);
             }
+        }
+    }
+
+    #[test]
+    fn ratio_updates_normalize_by_the_retained_rows() {
+        // y[i] = x[i+2] + w*x[i+1]. The last row is empty and the
+        // penultimate row contributes only w to the last scene sample.
+        let w = 1e-8_f32;
+        let taps = [1.0, w, 0.0, 0.0];
+        let dims = [1, 1, 4];
+        for fft in [false, true] {
+            let op = Convolution::with_backend(&taps, dims, dims, Some(Boundary::Zero), Some(fft))
+                .unwrap();
+            let (exposure, excluded) = op.ratio_exposure(1e-7);
+            let full = 1.0 + f64::from(w);
+            let last = if fft { 1.0 } else { full };
+            for (actual, expected) in exposure.iter().zip([0.0, f64::from(w), full, last]) {
+                assert!((actual - expected).abs() < 1e-13);
+            }
+            assert_eq!(excluded, if fft { vec![2, 3] } else { vec![3] });
+            // Blind and least-squares updates still use the exact support.
+            assert_eq!(op.unreachable_rows(&op.adjoint_f64(&[1.0; 4])), [3]);
+            assert_eq!(op.empty_rows(&taps), [3]);
         }
     }
 

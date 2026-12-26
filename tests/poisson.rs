@@ -8,6 +8,7 @@ use deconvolution::iterative::{
 };
 use deconvolution::nd::{known_psf, microscopy as volume};
 use deconvolution::optimization::{Cmle, Gmle, Qmle, cmle_with, gmle_with, qmle_with};
+use deconvolution::psf::Kernel2D;
 use deconvolution::psf::basic::{box2d, gaussian2d, gaussian3d, motion_linear};
 use deconvolution::simulate::blur::{blur_3d, blur_with};
 use deconvolution::simulate::noise::add_poisson_noise;
@@ -249,6 +250,62 @@ fn a_weak_row_still_updates_a_well_exposed_column() {
     let (result, _) = known_psf::richardson_lucy_with(&image, &psf, &config).unwrap();
     assert_eq!(result[[0, 0]], 1.5);
     assert!((result[[0, 1]] - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn counts_beyond_the_reach_of_the_psf_do_not_corrupt_the_scene() {
+    // The PSF peaks 14 pixels off center. Under a black border it sees the
+    // first rows through taps near 1e-20, although they hold a background.
+    let psf = Array2::from_shape_fn((31, 31), |(y, x)| {
+        let (dy, dx) = (y as f32 - 29.0, x as f32 - 15.0);
+        (-(dy * dy + dx * dx) / 4.5).exp()
+    });
+    let kernel = Kernel2D::new(psf).unwrap().normalized().unwrap();
+    let blurred = blur_with(&photo(48, 7), &kernel, Boundary::Zero).unwrap();
+    let data = blurred.mapv(|v| 100.0 * v + 5.0);
+    let psf = kernel.as_array();
+    let config = RichardsonLucy::new()
+        .iterations(30)
+        .boundary(Boundary::Zero);
+    let tv = RichardsonLucyTv::new()
+        .iterations(30)
+        .boundary(Boundary::Zero);
+    for (result, report) in [
+        known_psf::richardson_lucy_with(&data, psf, &config).unwrap(),
+        known_psf::damped_richardson_lucy_with(&data, psf, &config).unwrap(),
+        known_psf::richardson_lucy_tv_with(&data, psf, &tv).unwrap(),
+    ] {
+        let brightest = result.iter().copied().fold(0.0, f32::max);
+        assert!((50.0..500.0).contains(&brightest), "{brightest}");
+        assert!(is_nonincreasing(&report.objective_history));
+    }
+}
+
+#[test]
+fn bounded_ratios_preserve_faint_measurements_on_the_fft() {
+    // Only the center tap sees the bright top row. The other 36 equal taps
+    // project that row onto the next four, where no counts were recorded.
+    let psf = Array2::from_shape_fn((9, 9), |(y, x)| {
+        if (y, x) == (4, 4) {
+            1e-6
+        } else {
+            f32::from(y > 4)
+        }
+    });
+    let image = Array2::from_shape_fn((24, 24), |(y, _)| if y == 0 { 2.0 } else { 0.0 });
+    let config = RichardsonLucy::new()
+        .iterations(1)
+        .initial_estimate(InitialEstimate::Observed)
+        .boundary(Boundary::Zero);
+    let top = |cfg| {
+        known_psf::richardson_lucy_with(&image, &psf, &cfg)
+            .unwrap()
+            .0[[0, 12]]
+    };
+    assert_eq!(top(config.clone()), 0.0);
+    assert!((top(config.clone().filter_epsilon(1e-6)) - 2.0 / 36.0).abs() < 1e-6);
+    assert!((top(config.clone().background(1.0)) - 2e-6 / 36.0).abs() < 1e-12);
+    assert!((top(config.readout_noise(2.0)) - 1.6).abs() < 1e-6);
 }
 
 #[test]
