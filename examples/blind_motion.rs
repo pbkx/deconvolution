@@ -1,31 +1,35 @@
-use deconvolution::blind::{BlindRichardsonLucy, richardson_lucy_with};
+use deconvolution::Boundary;
+use deconvolution::blind::{BlindParametric, ParametricPsf, parametric_with};
 use deconvolution::psf::basic::motion_linear;
-use deconvolution::psf::init::uniform;
-use deconvolution::simulate::blur::blur;
-use deconvolution::simulate::noise::add_poisson_noise;
-use deconvolution::simulate::phantom::checkerboard_2d;
+use deconvolution::simulate::blur::blur_with;
+use deconvolution::simulate::noise::add_gaussian_noise;
+use deconvolution::simulate::phantom::phantom_3d;
 use image::{DynamicImage, GrayImage, Luma};
-use ndarray::Array2;
+use ndarray::{Array2, Axis};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let sharp = checkerboard_2d((128, 128), 8, 0.0, 1.0)?;
+    // A repeating pattern can mislead the spectral fit. Use one slice of a phantom.
+    let sharp = phantom_3d((1, 256, 256))?.index_axis_move(Axis(0), 0);
     let true_psf = motion_linear(13.0, 30.0)?;
-    let blurred = blur(&sharp, &true_psf)?;
-    let degraded = add_poisson_noise(&blurred, 40.0, 404)?;
+    let boundary = Boundary::Reflect;
+    let blurred = blur_with(&sharp, &true_psf, boundary)?;
+    let degraded = add_gaussian_noise(&blurred, 0.005, 404)?;
     let degraded_image = DynamicImage::ImageLuma8(array_to_gray(&degraded)?);
-    let initial_psf = uniform(true_psf.dims())?;
 
-    let output = richardson_lucy_with(
+    // Start with a rough length in pixels and a clockwise angle in degrees.
+    let start = ParametricPsf::MotionLinear {
+        length: 9.0,
+        angle_deg: 15.0,
+    };
+    let output = parametric_with(
         &degraded_image,
-        &initial_psf,
-        &BlindRichardsonLucy::new()
-            .iterations(20)
-            .filter_epsilon(1e-3)
-            .collect_history(true),
+        start,
+        (17, 17),
+        &BlindParametric::new().boundary(boundary),
     )?;
 
     println!(
-        "blind output: {}x{}, psf={}x{}, iterations={}",
+        "blind output: {}x{}, psf={}x{}, refinement iterations={}",
         output.image.width(),
         output.image.height(),
         output.psf.dims().1,

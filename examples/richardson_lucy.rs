@@ -1,6 +1,7 @@
+use deconvolution::Boundary;
 use deconvolution::iterative::{RichardsonLucy, richardson_lucy_with};
 use deconvolution::psf::basic::gaussian2d;
-use deconvolution::simulate::blur::blur;
+use deconvolution::simulate::blur::blur_with;
 use deconvolution::simulate::noise::add_poisson_noise;
 use deconvolution::simulate::phantom::checkerboard_2d;
 use image::{DynamicImage, GrayImage, Luma};
@@ -9,17 +10,15 @@ use ndarray::Array2;
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let sharp = checkerboard_2d((128, 128), 8, 0.0, 1.0)?;
     let psf = gaussian2d((9, 9), 1.6)?;
-    let blurred = blur(&sharp, &psf)?;
+    let boundary = Boundary::Reflect;
+    let blurred = blur_with(&sharp, &psf, boundary)?;
     let degraded = add_poisson_noise(&blurred, 24.0, 2026)?;
     let degraded_image = DynamicImage::ImageLuma8(array_to_gray(&degraded)?);
 
     let (restored, report) = richardson_lucy_with(
         &degraded_image,
         &psf,
-        &RichardsonLucy::new()
-            .iterations(20)
-            .filter_epsilon(1e-3)
-            .collect_history(true),
+        &RichardsonLucy::new().iterations(20).boundary(boundary),
     )?;
 
     println!(

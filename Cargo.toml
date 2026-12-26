@@ -15,7 +15,6 @@ include = [
     "/rust-toolchain.toml",
     "/LICENSE",
     "/README.md",
-    "/CHANGELOG.md",
     "/before_deconvolution.png",
     "/after_deconvolution.png",
 ]
