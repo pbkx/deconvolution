@@ -316,6 +316,34 @@ pub(crate) fn mask_weak_exposure(sensitivity: &mut [f64]) {
     }
 }
 
+/// Limit the cost of the initial backprojection for multiplicative solvers.
+///
+/// A zero estimate cannot recover, even if a blind PSF later widens. Seed
+/// weak but reachable samples with the signal mean and leave unseen ones dark.
+pub(crate) fn multiplicative_start(
+    signal: &[f32],
+    operator: &Convolution,
+    sensitivity: &mut [f64],
+    start: impl FnOnce(&[f32], &Convolution, &[f64]) -> Vec<f32>,
+) -> Vec<f32> {
+    if !operator.costly_backprojection(sensitivity, signal) {
+        return start(signal, operator, sensitivity);
+    }
+    let reachable: Vec<_> = sensitivity.iter().map(|&weight| weight > 0.0).collect();
+    mask_weak_exposure(sensitivity);
+    let mut scene = start(signal, operator, sensitivity);
+    let mean = sum(signal) / signal.len() as f64;
+    if mean > 0.0 {
+        let level = (mean as f32).max(f32::from_bits(1));
+        for ((value, seen), &weight) in scene.iter_mut().zip(reachable).zip(sensitivity.iter()) {
+            if seen && weight == 0.0 {
+                *value = level;
+            }
+        }
+    }
+    scene
+}
+
 /// Observation correlated with the PSF and corrected for border exposure.
 pub(crate) fn backprojection(
     signal: &[f32],
@@ -399,8 +427,8 @@ mod tests {
     use ndarray::{Array2, array};
 
     use super::{
-        NoiseStop, UnitPsf, backprojection, hidden_variance, mask_weak_exposure, normalize,
-        positive_start, smooth_start,
+        NoiseStop, UnitPsf, backprojection, hidden_variance, mask_weak_exposure,
+        multiplicative_start, normalize, positive_start, smooth_start,
     };
     use crate::core::channels::Channel;
     use crate::psf::basic::disk;
@@ -576,6 +604,30 @@ mod tests {
             mask_weak_exposure(&mut exposure);
             assert_eq!(exposure, [0.0, 0.0, limit, peak]);
         }
+    }
+
+    #[test]
+    fn wide_psfs_preserve_weak_support_without_refining_every_column() {
+        let mut taps = Array2::from_elem((15, 15), 1e-20);
+        taps[[7, 7]] = 1.0;
+        taps[[14, 14]] = 0.0;
+        let psf = UnitPsf::nonnegative(&taps).unwrap();
+        let op = psf.operator([1, 19, 20], None).unwrap();
+        let weights = op.adjoint_f64(&vec![1.; op.output_len()]);
+        let signal: Vec<_> = (0..op.output_len()).map(|i| (i % 2) as f32).collect();
+        assert!(op.costly_backprojection(&weights, &signal));
+        let mut exposure = weights.clone();
+        let scene = multiplicative_start(&signal, &op, &mut exposure, positive_start);
+        assert_eq!(scene[0], 0.0);
+        assert!(weights[1] > 0.0);
+        assert_eq!(scene[1], 0.5);
+        assert_eq!(exposure[1], 0.0);
+        assert!(!op.costly_backprojection(&exposure, &signal));
+        // A single point at the frame corner admits exact, inexpensive updates.
+        let mut point = vec![0.0; op.output_len()];
+        point[0] = 1.0;
+        assert!(!op.costly_backprojection(&weights, &point));
+        assert_eq!(op.backproject(&point, &weights)[1], weights[1]);
     }
 
     #[test]

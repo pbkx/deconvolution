@@ -12,7 +12,7 @@ use crate::psf::constraints::apply_constraints;
 use crate::psf::support::fit_to_dims;
 use crate::psf::{Kernel2D, PsfConstraint};
 use crate::solvers::poisson::divergence;
-use crate::solvers::setup::{UnitPsf, positive_start};
+use crate::solvers::setup::{UnitPsf, mask_weak_exposure, multiplicative_start, positive_start};
 use crate::{Boundary, Error, Result, StopReason};
 
 use super::{BlindOutput, BlindReport};
@@ -28,6 +28,10 @@ const PSF_STEPS: usize = 5;
 ///
 /// Each of the ten default iterations updates the image once and the PSF
 /// five times. Both updates divide by the sensitivity to the observed frame.
+/// When individual FFT corrections would cost more than the transform, the
+/// image update holds samples below `1e-7` of peak sensitivity at their current
+/// values. The solver checks sensitivity again after each round of PSF updates.
+///
 /// The initial PSF must be nonnegative, have positive mass and fit the frame.
 /// Negative observations are clipped to zero.
 ///
@@ -254,7 +258,7 @@ pub(crate) fn richardson_lucy_array2_with(
     } else {
         1.0
     };
-    let mut estimate = positive_start(&signal, &operator, &sensitivity);
+    let mut estimate = multiplicative_start(&signal, &operator, &mut sensitivity, positive_start);
     let mut report = BlindReport::new();
     if peak(&estimate) == 0.0 {
         report.stop_reason = StopReason::RelativeUpdate;
@@ -262,6 +266,10 @@ pub(crate) fn richardson_lucy_array2_with(
         for iteration in 1..=config.iterations {
             if iteration > 1 {
                 sensitivity = operator.adjoint_f64(&ones);
+                // Ratios can be nonzero only where the signal has a count.
+                if operator.costly_backprojection(&sensitivity, &signal) {
+                    mask_weak_exposure(&mut sensitivity);
+                }
             }
             let next_image = {
                 let ratio = ratios(&signal, &operator, &estimate, &taps, normalize, epsilon)?;

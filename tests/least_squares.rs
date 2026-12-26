@@ -246,6 +246,17 @@ fn hybrid_weight_can_be_overridden_and_reestimated() {
 }
 
 #[test]
+fn mrnsd_preserves_a_constant_scene_with_a_wide_psf() {
+    let kernel = gaussian2d((31, 31), 2.0).unwrap();
+    let config = Mrnsd::new().iterations(3);
+    for level in [0.0, 1.0, f32::MAX] {
+        let image = Array2::from_elem((32, 35), level);
+        let (restored, _) = known_psf::mrnsd_with(&image, kernel.as_array(), &config).unwrap();
+        assert_eq!(restored, image);
+    }
+}
+
+#[test]
 fn wpl_does_not_amplify_roundoff_in_weakly_exposed_pixels() {
     // Every strong tap shifts the source down or right. The bottom-right
     // corner is visible only through the optional weak central tap.

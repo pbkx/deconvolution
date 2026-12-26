@@ -29,6 +29,9 @@ const HYBRID_SHARE: f64 = 0.1;
 /// Each direction scales the negative gradient by the current scene.
 /// The step stops short of the positivity boundary so positive samples
 /// can recover. The PSF must have nonnegative taps and a positive sum.
+/// When correcting faint columns individually would cost more than the FFT,
+/// reachable samples below `1e-7` of peak sensitivity start at the mean of
+/// the nonnegative signal. Unobserved samples stay zero.
 ///
 /// By default, stop at the estimated residual of the best linear restoration
 /// or after 40 updates. [`Self::iterations`] selects a fixed count.

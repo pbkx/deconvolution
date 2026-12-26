@@ -1,7 +1,7 @@
 //! Modified residual norm steepest descent (Nagy and Strakos, 2000).
 
 use super::gradient::{LeastSquares, samples};
-use super::setup::backprojection;
+use super::setup::{backprojection, multiplicative_start};
 use crate::core::diagnostics::SolveReport;
 use crate::core::ops::{dot, relative_change, sum_squares};
 use crate::core::stopping::Limits;
@@ -25,11 +25,12 @@ impl Mrnsd {
         let mut monitor = self.limits.monitor();
         let operator = problem.operator;
         let signal: Vec<_> = problem.observed.iter().map(|v| v.max(0.0)).collect();
-        let sensitivity = operator.adjoint_f64(&vec![1.0; signal.len()]);
-        let mut estimate: Vec<f64> = backprojection(&signal, operator, &sensitivity)
-            .into_iter()
-            .map(f64::from)
-            .collect();
+        let mut sensitivity = operator.adjoint_f64(&vec![1.0; signal.len()]);
+        let mut estimate: Vec<f64> =
+            multiplicative_start(&signal, operator, &mut sensitivity, backprojection)
+                .into_iter()
+                .map(f64::from)
+                .collect();
         let mut residual = problem.residual(&estimate);
         let mut misfit = sum_squares(&residual);
 

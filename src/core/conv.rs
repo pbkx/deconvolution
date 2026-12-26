@@ -439,6 +439,51 @@ impl Convolution {
         self.adjoint_with(input, |value| value)
     }
 
+    /// Whether refining weak columns individually would cost more than the FFT.
+    /// Count the taps that actually reach the frame, including repeated borders.
+    pub(crate) fn costly_backprojection(&self, exposure: &[f64], signal: &[f32]) -> bool {
+        if !matches!(self.backend, Backend::Fft { .. }) || self.boundary == Some(Boundary::Periodic)
+        {
+            return false;
+        }
+        let limit = refinement_limit(exposure);
+        let mut budget = self.crossover * self.output_len() as f64;
+        for (index, &weight) in exposure.iter().enumerate() {
+            if weight > 0.0 && weight < limit {
+                let at = unravel(index, self.input);
+                let work = (0..3)
+                    .map(|axis| self.contributors(axis, at[axis]).count() as f64)
+                    .product::<f64>();
+                budget -= work;
+                if budget < 0.0 {
+                    return self.sparse_frame(signal).is_none();
+                }
+            }
+        }
+        false
+    }
+
+    /// For a few point sources, even visiting every source at every scene
+    /// sample fits the FFT budget. A repeated boundary breaks this one-to-one
+    /// correspondence between an observation and a tap.
+    fn sparse_frame(&self, input: &[impl Copy + Into<f64>]) -> Option<Vec<(Dims, f64)>> {
+        if !matches!(self.boundary, None | Some(Boundary::Zero)) {
+            return None;
+        }
+        let budget = (self.crossover * self.output_len() as f64 / self.input_len() as f64) as usize;
+        let mut points = Vec::new();
+        for (i, &sample) in input.iter().enumerate() {
+            let sample = sample.into();
+            if sample != 0.0 {
+                if points.len() == budget {
+                    return None;
+                }
+                points.push((unravel(i, self.output), sample));
+            }
+        }
+        Some(points)
+    }
+
     /// Transpose for division by a nonnegative blur's column sums.
     /// Very weakly exposed border pixels amplify FFT roundoff on division.
     /// Refine just those entries that would lose the extra precision of f64.
@@ -457,15 +502,34 @@ impl Convolution {
         if self.boundary == Some(Boundary::Periodic) || input.iter().all(|&v| v == input[0]) {
             return back;
         }
-        let peak = magnitude(exposure);
-        let limit = peak * f64::EPSILON / f64::from(f32::EPSILON);
+        let limit = refinement_limit(exposure);
+        let sparse = OnceCell::new();
         for (index, (&weight, value)) in exposure.iter().zip(&mut back).enumerate() {
             let weight = weight.into();
             if weight > 0.0 && weight < limit {
-                *value = self.column_dot(index, samples, input);
+                *value = match sparse.get_or_init(|| self.sparse_frame(input)) {
+                    Some(points) => self.sparse_column_dot(index, samples, points),
+                    None => self.column_dot(index, samples, input),
+                };
             }
         }
         back
+    }
+
+    /// Visit nonzero frame samples in the same order as [`Self::column_dot`].
+    fn sparse_column_dot(&self, index: usize, taps: &[f32], points: &[(Dims, f64)]) -> f64 {
+        let scene = unravel(index, self.input);
+        let [kd, kh, kw] = self.kernel;
+        let mut sum = Accumulator::default();
+        for &(frame, sample) in points.iter().rev() {
+            let [z, y, x] =
+                [0, 1, 2].map(|a| (scene[a] + self.axes[a].before).wrapping_sub(frame[a]));
+            if z < kd && y < kh && x < kw {
+                let lag = (z * kh + y) * kw + x;
+                sum.add(f64::from(taps[taps.len() - 1 - lag]) * sample);
+            }
+        }
+        sum.total()
     }
 
     /// Tap and frame coordinates that see this scene sample on one axis.
@@ -1183,6 +1247,11 @@ fn visible(index: usize, kernel: Dims, frame: Dims, boundary: Option<Boundary>) 
     (0..3).all(|a| p[a].abs_diff(kernel[a] / 2) < frame[a])
 }
 
+/// Below this exposure, FFT roundoff can exceed one sample ulp after division.
+fn refinement_limit(exposure: &[impl Copy + Into<f64>]) -> f64 {
+    magnitude(exposure) * f64::EPSILON / f64::from(f32::EPSILON)
+}
+
 /// Largest magnitude in a plane.
 fn magnitude(data: &[impl Copy + Into<f64>]) -> f64 {
     data.iter()
@@ -1477,6 +1546,27 @@ mod tests {
             let expected = direct.adjoint_f64(&values);
             for (index, v) in expected.into_iter().enumerate() {
                 assert_eq!(op.column_dot(index, taps, &values), v);
+            }
+        });
+    }
+
+    #[test]
+    fn sparse_column_products_match_direct_sums() {
+        for_each_operator(|op, taps, frame, kernel, boundary| {
+            let mut values = vec![0.0; op.output_len()];
+            values[0] = 1e50_f64;
+            values[op.output_len() / 2] = 0.125;
+            values[op.output_len() - 1] = 0.75;
+            let points = op.sparse_frame(&values);
+            if !matches!(boundary, None | Some(Boundary::Zero)) {
+                assert!(points.is_none());
+                return;
+            }
+            let points = points.unwrap();
+            let direct =
+                Convolution::with_backend(taps, kernel, frame, boundary, Some(false)).unwrap();
+            for (index, expected) in direct.adjoint_f64(&values).into_iter().enumerate() {
+                assert_eq!(op.sparse_column_dot(index, taps, &points), expected);
             }
         });
     }
